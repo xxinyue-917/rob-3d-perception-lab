@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -25,6 +26,8 @@ from rob498 import report                          # noqa: E402
 from rob498.config import RunManifest              # noqa: E402
 
 PARTS = ["b", "c", "d", "e"]
+B_EPOCHS = 50
+B_VOXEL_SIZES = (0.02, 0.05, 0.10)
 
 
 def main() -> int:
@@ -83,10 +86,8 @@ def main() -> int:
 
 def _run_part(part, args, manifest, table) -> None:
     if part == "b":
-        import segmentation  # noqa: F401
-        raise NotImplementedError(
-            "Part B: build_model, train, evaluate, voxel_size_ablation. Report "
-            "both fine-tuned and zero-shot numbers if you started from weights.")
+        _run_part_b(args, manifest, table)
+        return
     if part == "c":
         import splatting  # noqa: F401
         raise NotImplementedError(
@@ -105,6 +106,109 @@ def _run_part(part, args, manifest, table) -> None:
             "label_ground_truth_occupancy on sample_task_configurations, then evaluate_representations -- "
             "which holds the query procedure fixed, as E2 requires. Finish with "
             "find_ranking_flip and explain the mechanism.")
+
+
+def _run_part_b(args, manifest, table) -> None:
+    import json
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import torch
+
+    import segmentation as seg
+
+    out = args.out / "part_b"
+    out.mkdir(parents=True, exist_ok=True)
+    names, lut = seg.load_class_subset(args.data)
+    (out / "classes_used.txt").write_text("\n".join(names))
+    for key, v in [("b_epochs", B_EPOCHS), ("b_voxel_sizes_m", B_VOXEL_SIZES),
+                   ("b_features", "xyz only"), ("b_from_pretrained", False),
+                   ("b_fidelity", "val mIoU, point-level"), ("b_num_classes", len(names)),
+                   ("b_classes", "official top100.txt" if (args.data / "segmentation" /
+                    "top100.txt").exists() else "100 most frequent in train"),
+                   ("b_optim", "AdamW lr 1e-3 wd 1e-4, OneCycle, batch 2, crop 400k voxels"),
+                   ("b_aug", "z-rotation, scale 0.9-1.1, x-flip")]:
+        manifest.add_param(key, v)
+
+    val_loader = seg.make_loader(args.data, "val", lut)
+    models = {}
+    for vs in B_VOXEL_SIZES:  # B2 needs one model trained per voxel size
+        tag = f"{vs * 100:g}cm"
+        ckpt = out / f"model_{tag}.pt"
+        new = lambda: seg.build_model(num_classes=len(names), in_channels=seg.FEATURE_DIM).cuda()
+        if ckpt.exists():
+            model = new()  # reuse a finished run; delete the file to retrain
+            model.load_state_dict(torch.load(ckpt)["state_dict"])
+            log = json.loads((out / f"log_{tag}.json").read_text())
+        else:
+            resume = out / f"resume_{tag}.pt"
+            for attempt in range(5):  # a crashed DataLoader worker costs one epoch, not the run
+                try:
+                    train_loader = seg.make_loader(args.data, "train", lut, True)
+                    model, log = seg.train(new(), train_loader, val_loader, B_EPOCHS,
+                                           voxel_size=vs, ckpt=resume)
+                    break
+                except RuntimeError as e:
+                    if "DataLoader worker" not in str(e) or attempt == 4:
+                        raise
+                    print(f"  {e}; resuming from the last epoch", flush=True)
+            (out / f"log_{tag}.json").write_text(json.dumps(log))
+            torch.save({"state_dict": model.state_dict(), "voxel_size": vs, "classes": names},
+                       ckpt)
+            resume.unlink(missing_ok=True)
+        models[vs] = model
+        ep = np.arange(1, len(log["loss"]) + 1)
+        np.savetxt(out / f"log_{tag}.csv", np.c_[ep, log["loss"], log["train_miou"],
+                   log["val_miou"]], fmt="%g", delimiter=",",
+                   header="epoch,loss,train_miou,val_miou", comments="")
+        manifest.add_result(f"b_best_epoch_{tag}", log["best_epoch"])
+        fig, (a1, a2) = plt.subplots(1, 2, figsize=(10, 4))
+        a1.plot(ep, log["loss"]), a1.set(xlabel="epoch", ylabel="train loss")
+        a2.plot(ep, log["train_miou"], label="train (voxel, augmented)")
+        a2.plot(ep, log["val_miou"], label="val (point)")
+        a2.axvline(log["best_epoch"], ls=":", c="gray")
+        a2.set(xlabel="epoch", ylabel="mIoU"), a2.legend()
+        fig.suptitle(tag)
+        fig.savefig(out / f"curve_{tag}.png")
+        plt.close(fig)
+
+    # B1: per-class IoU of the 5 cm model.
+    main = 0.05 if 0.05 in models else B_VOXEL_SIZES[0]
+    for vs, mdl in models.items():  # keep only the evaluated model on the GPU (peak memory)
+        mdl.to("cuda" if vs == main else "cpu")
+    res = seg.evaluate(models[main], val_loader, main)
+    m = res.metrics(len(names))
+    np.savetxt(out / "per_class_iou.csv", np.c_[names, m["per_class_iou"]], fmt="%s",
+               delimiter=",", header="class,iou", comments="")
+    print(f"  B1: mIoU {m['miou']:.4f}, {res.inference_latency_ms:.1f} ms, "
+          f"{res.peak_memory_mb:.0f} MB")
+    manifest.add_result("b1_miou", m["miou"])
+    table.rows[0][1] = round(m["miou"], 4)  # fidelity; the other columns come from Part E
+
+    # B2: mIoU/latency vs voxel size, classes sorted by IoU drop (finest -> coarsest).
+    for mdl in models.values():
+        mdl.cuda()
+    recs = seg.voxel_size_ablation(models, val_loader, B_VOXEL_SIZES)
+    np.savetxt(out / "ablation.csv", [[r["voxel_size_m"], r["miou"], r["latency_ms"]]
+               for r in recs], fmt="%g", delimiter=",", header="voxel_size_m,miou,latency_ms",
+               comments="")
+    for r in recs:
+        manifest.add_result(f"b2_miou_{r['voxel_size_m'] * 100:g}cm", r["miou"])
+    ious = np.stack([r["per_class_iou"] for r in recs], 1)
+    drop = ious[:, 0] - ious[:, -1]
+    order = np.argsort(-np.nan_to_num(drop, nan=-1))
+    cols = ",".join(f"iou_{v * 100:g}cm" for v in B_VOXEL_SIZES)
+    np.savetxt(out / "ablation_drop.csv", np.c_[np.array(names)[order], ious[order], drop[order]],
+               fmt="%s", delimiter=",", header=f"class,{cols},drop", comments="")
+    fig, ax = plt.subplots()
+    ax.plot(B_VOXEL_SIZES, [r["miou"] for r in recs], "o-")
+    ax.set(xlabel="voxel size (m)", ylabel="mIoU")
+    ax.twinx().plot(B_VOXEL_SIZES, [r["latency_ms"] for r in recs], "s--", c="C1")
+    fig.savefig(out / "ablation.png")
+    for r in recs:
+        print(f"  B2 {r['voxel_size_m']} m: mIoU {r['miou']:.4f}, {r['latency_ms']:.1f} ms")
 
 
 if __name__ == "__main__":
