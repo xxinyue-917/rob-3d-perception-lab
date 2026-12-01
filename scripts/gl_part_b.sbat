@@ -1,6 +1,6 @@
 #!/bin/bash
 # Lab 1 Part B on a Great Lakes GPU node.  Submit from the repo root:
-#   sbatch scripts/gl_part_b.sbat
+#   mkdir -p logs && sbatch scripts/gl_part_b.sbat
 # Rerunning after a timeout resumes: finished voxel sizes load model_*.pt,
 # an unfinished one continues from resume_*.pt.
 #SBATCH --job-name=lab1-partb
@@ -9,7 +9,8 @@
 #SBATCH --gpus=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=48G
-#SBATCH --time=24:00:00
+# Class account MaxWall; chain jobs with --dependency to go longer.
+#SBATCH --time=08:00:00
 #SBATCH --output=logs/%x-%j.log
 
 set -euo pipefail
@@ -18,4 +19,5 @@ conda activate rob498
 
 DATA=/scratch/rob498_rob598s002f26_class_root/rob498_rob598s002f26_class/shared_data
 nvidia-smi --query-gpu=name,memory.total --format=csv
-python lab1/run_lab1.py --data "$DATA" --out results/ --part b --num-workers "$SLURM_CPUS_PER_TASK"
+# Unbuffered Python output keeps the Slurm log current.
+python -u lab1/run_lab1.py --data "$DATA" --out results/ --part b --num-workers "$SLURM_CPUS_PER_TASK"
