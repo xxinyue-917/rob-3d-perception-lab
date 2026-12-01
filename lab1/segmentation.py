@@ -8,8 +8,13 @@ office hours.
 from __future__ import annotations
 
 import copy
+import hashlib
+import os
+import sys
+import tempfile
 import time
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -187,13 +192,48 @@ def load_class_subset(data_root, num_classes=100):
     return names, lut
 
 
+class VoxelMappingError(ValueError):
+    def __init__(self, stage, detail, **arrays):
+        super().__init__(f"Invalid point-to-voxel mapping ({stage}): {detail}")
+        self.stage = stage
+        self.arrays = arrays
+
+    def save(self, directory, path, seed, voxel_size):
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=f"{path.stem}-{os.getpid()}-",
+                                         suffix=".npz", delete=False) as stream:
+            np.savez(stream, stage=self.stage, detail=str(self), scene=str(path),
+                     augmentation_seed=seed if seed is not None else -1,
+                     voxel_size=voxel_size, numpy_version=np.__version__, **self.arrays)
+            return stream.name
+
+
 def _voxelize_fast(points, voxel_size):
-    """Same point->voxel assignment as `voxelize`, ~6x faster: np.unique on one int64
-    key per point instead of on rows (which sorts raw bytes). Voxel order differs."""
+    """Group points by packed integer voxel keys and map each point to its voxel."""
     c = np.floor(np.asarray(points, float) / voxel_size).astype(np.int64)
     lo = c.min(0)
     c -= lo  # 21 bits per axis: fine up to ~40 km at 2 cm
-    uk, inverse = np.unique((c[:, 0] << 42) | (c[:, 1] << 21) | c[:, 2], return_inverse=True)
+    keys = (c[:, 0] << 42) | (c[:, 1] << 21) | c[:, 2]
+    # Sort key values directly to avoid the failing indirect sort in the worker.
+    uk = np.unique(keys)
+    inverse = np.searchsorted(uk, keys)
+    # Preserve the actual operands of a failed lookup; a later replay can be correct.
+    stage = None
+    lower, upper = inverse.min(initial=0), inverse.max(initial=-1)
+    if inverse.shape != keys.shape:
+        stage = "shape"
+    elif np.any(uk[1:] <= uk[:-1]):
+        stage = "unique_key_order"
+    elif lower < 0 or upper >= len(uk):
+        stage = "range"
+    elif not np.array_equal(uk[inverse], keys):
+        stage = "roundtrip"
+    if stage is not None:
+        raise VoxelMappingError(stage, f"indices {inverse.shape} in [{lower}, {upper}], "
+                                f"points {keys.shape}, voxels {len(uk)}",
+                                xyz=points, local_grid=c, origin=lo, point_keys=keys,
+                                unique_keys=uk, inverse=inverse)
     uniq = np.stack([uk >> 42, (uk >> 21) & 0x1FFFFF, uk & 0x1FFFFF], 1) + lo
     return uniq.astype(np.int32), inverse.reshape(-1)
 
@@ -207,12 +247,27 @@ def prepare_scene(coord, labels, voxel_size, num_classes, rng=None, max_voxels=N
         xyz = xyz @ rot.T * rng.uniform(0.9, 1.1) * [rng.choice([-1, 1]), 1, 1]
     coords, inverse = _voxelize_fast(xyz, voxel_size)
 
-    vlab = np.full(len(coords), -1, np.int64)
+    nvox = len(coords)
+    if (inverse.shape != (len(coord),) or inverse.min(initial=0) < 0
+            or inverse.max(initial=-1) >= nvox):
+        raise VoxelMappingError("after_lookup", f"indices {inverse.shape}, "
+                                f"points {len(coord)}, voxels {nvox}",
+                                xyz=xyz, coords=coords, inverse=inverse)
+    if labels.shape != inverse.shape or (labels.size and labels.max() >= num_classes):
+        raise ValueError(f"Invalid point labels for {num_classes} classes")
     ok = labels >= 0
     keys, counts = np.unique(inverse[ok] * num_classes + labels[ok], return_counts=True)
-    order = np.lexsort((-counts, keys // num_classes))  # per voxel, most frequent first
-    vox, first = np.unique(keys[order] // num_classes, return_index=True)
-    vlab[vox] = keys[order][first] % num_classes
+    vox, classes = np.divmod(keys, num_classes)
+    if vox.min(initial=0) < 0 or vox.max(initial=-1) >= nvox:
+        raise VoxelMappingError("class_votes", f"invalid vote index among {nvox} voxels",
+                                xyz=xyz, coords=coords, inverse=inverse, labels=labels,
+                                vote_keys=keys, vote_voxels=vox, num_classes=num_classes)
+    max_votes = np.zeros(nvox, dtype=counts.dtype)
+    np.maximum.at(max_votes, vox, counts)
+    winners = counts == max_votes[vox]
+    vlab = np.full(nvox, num_classes, dtype=np.int64)
+    np.minimum.at(vlab, vox[winners], classes[winners])  # lowest class wins ties
+    vlab[vlab == num_classes] = -1
 
     feats = (coords + 0.5) * voxel_size  # normalise over the whole scene, before any crop
     feats[:, :2] -= feats[:, :2].mean(axis=0)
@@ -228,38 +283,99 @@ def prepare_scene(coord, labels, voxel_size, num_classes, rng=None, max_voxels=N
 class SceneDataset(torch.utils.data.Dataset):
     """One split; preprocessing runs in DataLoader workers. train/evaluate set voxel_size."""
 
-    def __init__(self, data_root, split, lut, train=False, max_scenes=None):
+    def __init__(self, data_root, split, lut, train=False, max_scenes=None, trace_scenes=False,
+                 failure_dir=None):
         self.files = sorted((Path(data_root) / "segmentation" / split).glob("*.npz"))[:max_scenes]
         self.lut, self.train, self.voxel_size = lut, train, 0.05
+        self.trace_scenes = trace_scenes
+        self.failure_dir = failure_dir
 
     def __len__(self):
         return len(self.files)
 
     def __getitem__(self, i):
-        scene = load_seg_scene(self.files[i])
-        labels = np.where(scene.segment >= 0, self.lut[scene.segment.clip(0)], -1)
-        # torch seeds each worker from the global seed, so augmentation follows --seed
-        rng = np.random.default_rng(torch.randint(2**31, (1,)).item()) if self.train else None
-        coords, feats, vlab, inverse = prepare_scene(
-            scene.coord, labels, self.voxel_size, self.lut.max() + 1, rng,
-            max_voxels=400_000 if self.train else None)
+        path = self.files[i]
+        seed = torch.randint(2**31, (1,)).item() if self.train else None
+        context = f"scene={path}, voxel_size={self.voxel_size}, augmentation_seed={seed}, pid={os.getpid()}"
+        if self.trace_scenes:
+            print(context, file=sys.stderr, flush=True)
+        try:
+            scene = load_seg_scene(path)
+            labels = np.where(scene.segment >= 0, self.lut[scene.segment.clip(0)], -1)
+            rng = np.random.default_rng(seed) if self.train else None
+            coords, feats, vlab, inverse = prepare_scene(
+                scene.coord, labels, self.voxel_size, self.lut.max() + 1, rng,
+                max_voxels=400_000 if self.train else None)
+        except Exception as error:
+            capture = ""
+            if isinstance(error, VoxelMappingError) and self.failure_dir is not None:
+                try:
+                    capture = f"; capture={error.save(self.failure_dir, path, seed, self.voxel_size)}"
+                except OSError as save_error:
+                    capture = f"; capture failed: {save_error}"
+            raise RuntimeError(f"Preprocessing failed ({context}): {error}{capture}") from error
         return dict(coords=coords, feats=feats, labels=vlab, inverse=inverse,
-                    point_labels=labels.astype(np.int16))
+                    point_labels=labels.astype(np.int16), name=self.files[i].stem,
+                    augmentation_seed=seed)
 
 
-def collate(samples):
+def _raise_invalid_labels(batch, num_classes, stage, failure_dir):
+    labels = batch["labels"].numpy()
+    scenes = batch["scenes"]
+    names = [s["name"] for s in scenes]
+    invalid = labels[(labels < -1) | (labels >= num_classes)]
+    observed = hashlib.sha256(labels).hexdigest()
+    message = (f"Label integrity failure in {stage} batch {names}: "
+               f"out-of-range values={np.unique(invalid)[:10].tolist()}, "
+               f"worker_sha256={batch.get('worker_label_sha256')}, observed_sha256={observed}")
+    if failure_dir is not None:
+        try:
+            directory = Path(failure_dir)
+            directory.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=directory, prefix=f"labels-{stage}-{os.getpid()}-",
+                                             suffix=".npz", delete=False) as stream:
+                np.savez(stream, stage=stage, scenes=names, num_classes=num_classes,
+                         seeds=[s["augmentation_seed"] if s.get("augmentation_seed") is not None
+                                else -1 for s in scenes],
+                         lengths=[len(s["labels"]) for s in scenes],
+                         batch_labels=labels, scene_labels=np.concatenate([s["labels"] for s in scenes]),
+                         worker_sha256=batch.get("worker_label_sha256", ""),
+                         observed_sha256=observed)
+                message += f"; capture={stream.name}"
+        except OSError as error:
+            message += f"; capture failed: {error}"
+    raise ValueError(message)
+
+
+def _check_received_labels(batch, num_classes, failure_dir):
+    labels = batch["labels"]
+    sender_hash = batch.get("worker_label_sha256")
+    if ((labels < -1) | (labels >= num_classes)).any() or (
+            sender_hash is not None and hashlib.sha256(labels.numpy()).hexdigest() != sender_hash):
+        _raise_invalid_labels(batch, num_classes, "parent", failure_dir)
+
+
+def collate(samples, *, num_classes=None, failure_dir=None):
     coords = [np.c_[np.full(len(s["coords"]), b, np.int32), s["coords"]]
               for b, s in enumerate(samples)]
-    return dict(coords=torch.from_numpy(np.concatenate(coords)),
-                feats=torch.from_numpy(np.concatenate([s["feats"] for s in samples])),
-                labels=torch.from_numpy(np.concatenate([s["labels"] for s in samples])),
-                scenes=samples)
+    labels = np.concatenate([s["labels"] for s in samples])
+    batch = dict(coords=torch.from_numpy(np.concatenate(coords)),
+                 feats=torch.from_numpy(np.concatenate([s["feats"] for s in samples])),
+                 labels=torch.from_numpy(labels), scenes=samples)
+    if failure_dir is not None and num_classes is not None:
+        batch["worker_label_sha256"] = hashlib.sha256(labels).hexdigest()
+        if labels.size and (labels.min() < -1 or labels.max() >= num_classes):
+            _raise_invalid_labels(batch, num_classes, "worker", failure_dir)
+    return batch
 
 
-def make_loader(data_root, split, lut, train=False, max_scenes=None, num_workers=16):
+def make_loader(data_root, split, lut, train=False, max_scenes=None, num_workers=16, trace_scenes=False,
+                failure_dir=None):
     return torch.utils.data.DataLoader(
-        SceneDataset(data_root, split, lut, train, max_scenes), batch_size=2 if train else 1,
-        shuffle=train, num_workers=num_workers, collate_fn=collate)
+        SceneDataset(data_root, split, lut, train, max_scenes, trace_scenes, failure_dir),
+        batch_size=2 if train else 1, shuffle=train, num_workers=num_workers,
+        collate_fn=partial(collate, num_classes=int(lut.max()) + 1, failure_dir=failure_dir),
+        multiprocessing_context="spawn" if num_workers else None)
 
 
 @torch.no_grad()
@@ -270,6 +386,17 @@ def predict(model, coord, voxel_size):
     coords, feats, _, inverse = prepare_scene(coord, np.full(len(coord), -1), voxel_size, 1)
     c = np.c_[np.zeros(len(coords), np.int32), coords]
     return model(torch.from_numpy(feats).to(dev), torch.from_numpy(c).to(dev)).argmax(1).cpu().numpy()[inverse]
+
+
+def _save_resume_checkpoint(state, path):
+    path = Path(path)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=path.name + ".") as staging:
+        tmp = Path(staging) / path.name
+        with tmp.open("wb") as stream:
+            torch.save(state, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        tmp.replace(path)
 
 
 def train(model, train_loader, val_loader, epochs: int = 50, **kwargs):
@@ -301,6 +428,7 @@ def train(model, train_loader, val_loader, epochs: int = 50, **kwargs):
         model.train()
         cm, losses = 0, []
         for b in train_loader:
+            _check_received_labels(b, k, getattr(train_loader.dataset, "failure_dir", None))
             labels = b["labels"].to(dev)
             if not (labels >= 0).any():  # all-ignore crop: loss would be NaN
                 continue
@@ -324,8 +452,8 @@ def train(model, train_loader, val_loader, epochs: int = 50, **kwargs):
               f"{log['train_miou'][-1]:.3f}  val {val:.3f}  ({time.perf_counter() - t0:.0f} s)",
               flush=True)
         if ckpt:
-            torch.save(dict(model=model.state_dict(), opt=opt.state_dict(),
-                            sched=sched.state_dict(), log=log, best=best, epoch=epoch), ckpt)
+            _save_resume_checkpoint(dict(model=model.state_dict(), opt=opt.state_dict(),
+                                         sched=sched.state_dict(), log=log, best=best, epoch=epoch), ckpt)
     model.load_state_dict(best)
     return model, log
 

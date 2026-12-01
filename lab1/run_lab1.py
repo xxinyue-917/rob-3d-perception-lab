@@ -37,6 +37,10 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=Path("results"))
     ap.add_argument("--part", choices=[*PARTS, "all"], default="all")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--num-workers", type=int, default=16,
+                    help="Part B preprocessing workers (default: %(default)s).")
+    ap.add_argument("--trace-scenes", action="store_true",
+                    help="Part B: print the scene and augmentation seed before preprocessing.")
     ap.add_argument("--recon-threshold", type=float, default=0.05,
                     help="One threshold for C3 and D3, so the splat and "
                          "feed-forward numbers are comparable.")
@@ -44,6 +48,8 @@ def main() -> int:
                     help="Part E: radius (m) of the spherical "
                          "robot, the same for every representation and the GT.")
     args = ap.parse_args()
+    if args.num_workers < 0:
+        ap.error("--num-workers must be nonnegative")
 
     if not args.data.exists():
         print(f"error: {args.data} does not exist. Run fetch_data.py. Note the "
@@ -59,6 +65,7 @@ def main() -> int:
     table = report.lab1_summary_table()
     parts = PARTS if args.part == "all" else [args.part]
     completed, failed = [], []
+    had_exception = False
 
     for part in parts:
         print(f"\n=== Part {part.upper()} " + "=" * 50)
@@ -69,6 +76,7 @@ def main() -> int:
             print(f"  not implemented: {e}")
             failed.append(part)
         except Exception:
+            had_exception = True
             print("  FAILED with an exception:")
             traceback.print_exc()
             failed.append(part)
@@ -81,7 +89,7 @@ def main() -> int:
     print("\nReminder: three pipelines and a PSNR table is the failure mode this "
           "lab is built around. Part E is 40 points and it asks a different "
           "question than Parts B-D do.")
-    return 0
+    return int(had_exception)
 
 
 def _run_part(part, args, manifest, table) -> None:
@@ -132,7 +140,10 @@ def _run_part_b(args, manifest, table) -> None:
                    ("b_aug", "z-rotation, scale 0.9-1.1, x-flip")]:
         manifest.add_param(key, v)
 
-    val_loader = seg.make_loader(args.data, "val", lut)
+    loader_options = dict(num_workers=args.num_workers, trace_scenes=args.trace_scenes,
+                          failure_dir=out / "voxel_failures")
+    manifest.add_param("b_num_workers", args.num_workers)
+    val_loader = seg.make_loader(args.data, "val", lut, **loader_options)
     models = {}
     for vs in B_VOXEL_SIZES:  # B2 needs one model trained per voxel size
         tag = f"{vs * 100:g}cm"
@@ -144,16 +155,9 @@ def _run_part_b(args, manifest, table) -> None:
             log = json.loads((out / f"log_{tag}.json").read_text())
         else:
             resume = out / f"resume_{tag}.pt"
-            for attempt in range(5):  # a crashed DataLoader worker costs one epoch, not the run
-                try:
-                    train_loader = seg.make_loader(args.data, "train", lut, True)
-                    model, log = seg.train(new(), train_loader, val_loader, B_EPOCHS,
-                                           voxel_size=vs, ckpt=resume)
-                    break
-                except RuntimeError as e:
-                    if "DataLoader worker" not in str(e) or attempt == 4:
-                        raise
-                    print(f"  {e}; resuming from the last epoch", flush=True)
+            train_loader = seg.make_loader(args.data, "train", lut, True, **loader_options)
+            model, log = seg.train(new(), train_loader, val_loader, B_EPOCHS,
+                                   voxel_size=vs, ckpt=resume)
             (out / f"log_{tag}.json").write_text(json.dumps(log))
             torch.save({"state_dict": model.state_dict(), "voxel_size": vs, "classes": names},
                        ckpt)
