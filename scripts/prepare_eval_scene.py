@@ -9,8 +9,10 @@ depth (the DSLR has no sensor depth) and is held out of Part B training.
   images/  RGB frames decoded from iphone/rgb.mkv, downscaled by --downscale
   depth/   uint16 mm from iphone/depth.bin (256x192 LiDAR), nearest-upsampled
            to the RGB size so depth is pixel-aligned with RGB
-  cameras.json  poses from iphone/nerfstudio/transforms.json, OpenGL -> OpenCV
-           via dataset.cameras_from_nerfstudio; every --test-every-th frame is
+  cameras.json  poses = `aligned_pose` from iphone/pose_intrinsic_imu.json
+           (camera-to-world, OpenCV axes, mesh frame; the nerfstudio
+           transforms.json poses are recentred and miss the mesh by ~1 m).
+           Intrinsics from transforms.json. Every --test-every-th frame is
            held out (the iPhone capture has no official NVS split)
   mesh.ply  scans/mesh_aligned_0.05.ply (laser scan, same world frame)
 
@@ -32,7 +34,7 @@ import cv2
 import numpy as np
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "lab1"), str(Path(__file__).resolve().parents[1])]
-from dataset import cameras_from_nerfstudio, load_eval_scene  # noqa: E402
+from dataset import load_eval_scene  # noqa: E402
 
 DEPTH_H, DEPTH_W = 192, 256  # ScanNet++ iPhone LiDAR resolution
 
@@ -118,16 +120,22 @@ def main() -> int:
             written += 1
         idx += 1
 
-    # Poses: rename frames to match the files, convert OpenGL -> OpenCV, rescale K.
-    for f in frames:
-        f["file_path"] = f"frame_{frame_index(f['file_path']):06d}.jpg"
-    names = [Path(f["file_path"]).stem for f in frames]
-    test = set(names[args.test_every // 2::args.test_every])
-    cams = cameras_from_nerfstudio({**tf, "frames": [f for f in frames if Path(f["file_path"]).stem not in test],
-                                    "test_frames": [f for f in frames if Path(f["file_path"]).stem in test]})
+    # Poses: aligned_pose from pose_intrinsic_imu.json -- camera-to-world, OpenCV axes,
+    # in the laser-scan (mesh) frame. The nerfstudio transforms are recentred and do
+    # not sit on the mesh (see scripts/diagnose_eval_scene.py).
+    imu = {frame_index(k): v for k, v in json.loads((ip / "pose_intrinsic_imu.json").read_text()).items()}
+    names = [f"frame_{i:06d}" for i in sorted(wanted)]
+    missing = [n for n in names if frame_index(n) not in imu]
+    if missing:
+        raise SystemExit(f"no aligned_pose for {missing[:5]} ...")
+    test = names[args.test_every // 2::args.test_every]
     s = 1.0 / args.downscale
-    cams["K"] = [[tf["fl_x"] * s, 0.0, tf["cx"] * s], [0.0, tf["fl_y"] * s, tf["cy"] * s], [0.0, 0.0, 1.0]]
-    cams.update(width=W, height=H, depth_scale=1000.0, source=str(args.scene))
+    cams = {"K": [[tf["fl_x"] * s, 0.0, tf["cx"] * s], [0.0, tf["fl_y"] * s, tf["cy"] * s], [0.0, 0.0, 1.0]],
+            "width": W, "height": H, "depth_scale": 1000.0, "source": str(args.scene),
+            "pose_source": "iphone/pose_intrinsic_imu.json aligned_pose (OpenCV, mesh frame)",
+            "frames": [{"name": n, "T_wc": np.asarray(imu[frame_index(n)]["aligned_pose"]).tolist()}
+                       for n in names],
+            "train": [n for n in names if n not in set(test)], "test": test}
     (args.out / "cameras.json").write_text(json.dumps(cams, indent=1))
     shutil.copy(args.scene / "scans" / "mesh_aligned_0.05.ply", args.out / "mesh.ply")
     print(f"wrote {args.out}: {len(cams['train'])} train / {len(cams['test'])} test views, {W}x{H}")
