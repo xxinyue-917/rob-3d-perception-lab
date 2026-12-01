@@ -17,8 +17,14 @@ set -euo pipefail
 eval "$(conda shell.bash hook)"
 conda activate rob498
 # gsplat JIT-compiles its CUDA kernels on first use and needs nvcc 12.x for it;
-# the build is cached in ~/.cache/torch_extensions afterwards.
-module load "$(module -t avail cuda 2>&1 | grep -m1 '^cuda/12')"
+# the build is cached in ~/.cache/torch_extensions afterwards. Only nvcc is taken
+# from the module: its libraries (older than torch's bundled CUDA 12.4 ones) would
+# shadow torch's on LD_LIBRARY_PATH and break `import torch` (libnvJitLink).
+OLD_LD=${LD_LIBRARY_PATH:-}
+module load "$(module -t avail cuda 2>&1 | grep '^cuda/12' | sort -V | tail -1)"
+export CUDA_HOME=$(dirname "$(dirname "$(command -v nvcc)")")
+export LD_LIBRARY_PATH=$OLD_LD
+python -c "import torch, gsplat; print('torch', torch.__version__, '| gsplat', gsplat.__version__)"
 
 DATA=${DATA:-/scratch/rob498_rob598s002f26_class_root/rob498_rob598s002f26_class/$USER/lab1_data}
 EVAL_SCENE=25aa952aa3
