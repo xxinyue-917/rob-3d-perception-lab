@@ -15,7 +15,8 @@ depth (the DSLR has no sensor depth) and is held out of Part B training.
   mesh.ply  scans/mesh_aligned_0.05.ply (laser scan, same world frame)
 
 Ends with a self-check: depth back-projected with the written poses must land
-on the GT mesh. Not graded; dataset tooling only.
+on the GT mesh. Not graded; dataset tooling only. Needs `pip install lz4` for
+scenes whose depth.bin is per-frame lz4 (e.g. 25aa952aa3).
 """
 from __future__ import annotations
 
@@ -44,17 +45,27 @@ def read_depth(path: Path) -> np.ndarray:
         return d.reshape(-1, DEPTH_H, DEPTH_W)
     except (zlib.error, ValueError):
         pass
-    frames, pos = [], 0  # per frame: uint32 size, then a zlib (float32 m) or lz4 (uint16 mm) block
+    # Per frame: uint32 size, then an lz4 block (uint16 mm) or, failing that, a raw-
+    # deflate block (float32 m) -- lz4 FIRST, as the ScanNet++ toolbox does: raw
+    # deflate is lenient enough to "decode" lz4 bytes into garbage.
+    import lz4.block
+
+    n_px, frames, pos = DEPTH_H * DEPTH_W, [], 0
     while pos < len(raw):
         size = int.from_bytes(raw[pos:pos + 4], "little")
         block, pos = raw[pos + 4:pos + 4 + size], pos + 4 + size
         try:
-            frames.append(np.frombuffer(zlib.decompress(block, wbits=-zlib.MAX_WBITS), np.float32))
-        except zlib.error:
-            import lz4.block
-            mm = np.frombuffer(lz4.block.decompress(block, uncompressed_size=DEPTH_H * DEPTH_W * 2),
-                               np.uint16)
-            frames.append(mm.astype(np.float32) / 1000.0)
+            out = lz4.block.decompress(block, uncompressed_size=n_px * 2)
+            if len(out) != n_px * 2:
+                raise ValueError("short lz4 frame")
+            frames.append(np.frombuffer(out, np.uint16).astype(np.float32) / 1000.0)
+            continue
+        except (lz4.block.LZ4BlockError, ValueError):
+            pass
+        out = zlib.decompress(block, wbits=-zlib.MAX_WBITS)
+        if len(out) != n_px * 4:
+            raise ValueError(f"depth frame {len(frames)}: {len(out)} bytes, expected {n_px * 4}")
+        frames.append(np.frombuffer(out, np.float32))
     return np.stack(frames).reshape(-1, DEPTH_H, DEPTH_W)
 
 
