@@ -1,0 +1,15 @@
+name, memory.total [MiB]
+NVIDIA A40, 46068 MiB
+
+=== Part B ==================================================
+/gpfs/accounts/rob498_rob598s002f26_class_root/rob498_rob598s002f26_class/xxinyue/rob-3d-perception-lab/lab1/run_lab1.py:154: FutureWarning: You are using `torch.load` with `weights_only=False` (the current default value), which uses the default pickle module implicitly. It is possible to construct malicious pickle data which will execute arbitrary code during unpickling (See https://github.com/pytorch/pytorch/blob/main/SECURITY.md#untrusted-models for more details). In a future release, the default value for `weights_only` will be flipped to `True`. This limits the functions that could be executed during unpickling. Arbitrary objects will no longer be allowed to be loaded via this mode unless they are explicitly allowlisted by the user via `torch.serialization.add_safe_globals`. We recommend you start setting `weights_only=True` for any use case where you don't have full control of the loaded file. Please open an issue on GitHub for any issues related to this experimental feature.
+  model.load_state_dict(torch.load(ckpt)["state_dict"])
+  B1: mIoU 0.2664, 17.6 ms, 545 MB
+  B2 0.02 m: mIoU 0.3062, 49.0 ms
+  B2 0.05 m: mIoU 0.2664, 18.2 ms
+  B2 0.1 m: mIoU 0.2200, 15.1 ms
+
+==============================================================
+completed: ['b']   outstanding: none
+
+Reminder: three pipelines and a PSNR table is the failure mode this lab is built around. Part E is 40 points and it asks a different question than Parts B-D do.
