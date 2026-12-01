@@ -11,9 +11,12 @@ finding."
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 
 import numpy as np
+
+SH_C0 = 0.28209479177387814  # degree-0 spherical-harmonic constant
 
 
 @dataclass
@@ -144,8 +147,155 @@ def fit_splats(images, poses, intrinsics, n_iterations: int = 30_000, **kwargs) 
     count, wall-clock fit time, and peak GPU memory. Held-out means held out --
     if the fit ever saw those views, every number in your report is optimistic
     and the comparison against the other two representations is void.
+
+    kwargs: init_points (N, 3) and init_colors (N, 3) uint8 -- the sensor cloud of
+    the training views (``scene.fused_points``); without them a random cloud in
+    the camera bounds is used. sh_degree (3), seed (0), log_every (1000).
+    Hyper-parameters follow gsplat's examples/simple_trainer.py defaults.
     """
-    raise NotImplementedError("Lab 1 C1: fit the 3DGS model")
+    import torch
+    import torch.nn.functional as F
+    from gsplat import rasterization
+    from gsplat.strategy import DefaultStrategy
+    from scipy.spatial import cKDTree
+
+    from rob498.se3 import inverse
+
+    dev = torch.device("cuda")
+    sh_degree, log_every = kwargs.get("sh_degree", 3), kwargs.get("log_every", 1000)
+    torch.manual_seed(kwargs.get("seed", 0))
+    rng = np.random.default_rng(kwargs.get("seed", 0))
+    V, H, W, _ = np.shape(images)
+    gts = torch.as_tensor(np.asarray(images, np.float32))                 # stays on CPU
+    viewmats = torch.as_tensor(np.stack([inverse(T) for T in poses]), dtype=torch.float32, device=dev)
+    Ks = torch.as_tensor(intrinsics, dtype=torch.float32, device=dev)[None]
+    centres = np.asarray(poses)[:, :3, 3]
+    scene_scale = 1.1 * float(np.linalg.norm(centres - centres.mean(0), axis=1).max())
+
+    pts = kwargs.get("init_points")
+    if pts is None:  # random init inside the camera bounds
+        lo, hi = centres.min(0) - scene_scale, centres.max(0) + scene_scale
+        pts, cols = rng.uniform(lo, hi, (100_000, 3)), rng.integers(0, 256, (100_000, 3))
+    else:
+        cols = kwargs.get("init_colors", np.full((len(pts), 3), 128))
+    pts, rgb = np.asarray(pts, np.float32), np.asarray(cols, np.float32) / 255.0
+    d, _ = cKDTree(pts).query(pts, k=4)                                    # 3 nearest neighbours
+    log_s = np.log(np.clip(d[:, 1:].mean(1), 1e-4, None))
+    n = len(pts)
+
+    t = lambda a: torch.nn.Parameter(torch.as_tensor(a, dtype=torch.float32, device=dev))
+    params = torch.nn.ParameterDict({
+        "means": t(pts),
+        "scales": t(np.repeat(log_s[:, None], 3, 1)),                      # log metres
+        "quats": t(rng.normal(size=(n, 4))),                               # (w, x, y, z)
+        "opacities": t(np.full(n, np.log(0.1 / 0.9))),                     # logit(0.1)
+        "sh0": t(((rgb - 0.5) / SH_C0)[:, None]),
+        "shN": t(np.zeros((n, (sh_degree + 1) ** 2 - 1, 3))),
+    })
+    lrs = {"means": 1.6e-4 * scene_scale, "scales": 5e-3, "quats": 1e-3,
+           "opacities": 5e-2, "sh0": 2.5e-3, "shN": 2.5e-3 / 20}
+    opts = {k: torch.optim.Adam([params[k]], lr=lr, eps=1e-15) for k, lr in lrs.items()}
+    # means lr decays exponentially to 1% of its start, as in the reference trainer
+    mean_sched = torch.optim.lr_scheduler.ExponentialLR(opts["means"], 0.01 ** (1 / n_iterations))
+    strategy = DefaultStrategy()
+    strategy.check_sanity(params, opts)
+    state = strategy.initialize_state(scene_scale=scene_scale)
+
+    torch.cuda.reset_peak_memory_stats(dev)
+    t0 = time.perf_counter()
+    for step in range(n_iterations):
+        i = int(rng.integers(V))
+        gt = gts[i].to(dev, non_blocking=True)[None]
+        render, _, info = rasterization(
+            params["means"], params["quats"], torch.exp(params["scales"]),
+            torch.sigmoid(params["opacities"]), torch.cat([params["sh0"], params["shN"]], 1),
+            viewmats[i:i + 1], Ks, W, H, sh_degree=min(step // 1000, sh_degree), packed=False)
+        loss = 0.8 * F.l1_loss(render, gt) + 0.2 * (1 - _ssim(render, gt))
+        strategy.step_pre_backward(params, opts, state, step, info)
+        loss.backward()
+        for o in opts.values():
+            o.step()
+            o.zero_grad(set_to_none=True)
+        mean_sched.step()
+        strategy.step_post_backward(params, opts, state, step, info, packed=False)
+        if log_every and (step % log_every == 0 or step == n_iterations - 1):
+            print(f"  [3dgs] step {step}: loss {loss.item():.4f}, "
+                  f"{len(params['means'])} gaussians", flush=True)
+    torch.cuda.synchronize(dev)
+    fit_time = time.perf_counter() - t0
+
+    g = {k: v.detach().cpu().numpy() for k, v in params.items()}
+    q = g["quats"] / np.linalg.norm(g["quats"], axis=1, keepdims=True)
+    model = SplatModel(means=g["means"], scales=np.exp(g["scales"]),
+                       rotations=q[:, [1, 2, 3, 0]],                       # wxyz -> xyzw
+                       opacities=1 / (1 + np.exp(-g["opacities"])),
+                       sh_coeffs=np.concatenate([g["sh0"], g["shN"]], 1),
+                       fit_time_s=fit_time,
+                       peak_gpu_mb=torch.cuda.max_memory_allocated(dev) / 2**20)
+    model.validate()
+    return model
+
+
+def _ssim(x, y, window: int = 11, sigma: float = 1.5):
+    """Differentiable SSIM of (B, H, W, C) images in [0, 1] (Gaussian window)."""
+    import torch
+    import torch.nn.functional as F
+
+    x, y = x.permute(0, 3, 1, 2), y.permute(0, 3, 1, 2)
+    c = x.shape[1]
+    g = torch.exp(-(torch.arange(window, device=x.device) - window // 2) ** 2 / (2 * sigma ** 2))
+    g = (g / g.sum())[None] * (g / g.sum())[:, None]
+    w = g.expand(c, 1, window, window).contiguous()
+    blur = lambda z: F.conv2d(z, w, padding=window // 2, groups=c)
+    mx, my = blur(x), blur(y)
+    vx, vy, cov = blur(x * x) - mx ** 2, blur(y * y) - my ** 2, blur(x * y) - mx * my
+    c1, c2 = 0.01 ** 2, 0.03 ** 2
+    s = ((2 * mx * my + c1) * (2 * cov + c2)) / ((mx ** 2 + my ** 2 + c1) * (vx + vy + c2))
+    return s.mean()
+
+
+def render(model: SplatModel, T_wc: np.ndarray, K: np.ndarray, width: int, height: int):
+    """(H, W, 3) image in [0, 1] of `model` seen from camera-to-world pose `T_wc`."""
+    import torch
+    from gsplat import rasterization
+
+    from rob498.se3 import inverse
+
+    dev = torch.device("cuda")
+    f = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=dev)
+    sh = f(model.sh_coeffs)
+    with torch.no_grad():
+        img, _, _ = rasterization(
+            f(model.means), f(model.rotations[:, [3, 0, 1, 2]]), f(model.scales),
+            f(model.opacities), sh, f(inverse(T_wc))[None], f(K)[None], width, height,
+            sh_degree=int(round(np.sqrt(sh.shape[1]))) - 1)
+    return img[0].clamp(0, 1).cpu().numpy()
+
+
+def evaluate_views(model: SplatModel, images, poses, K) -> dict:
+    """PSNR / SSIM / LPIPS of `model` on held-out views; per-view lists and means."""
+    import lpips
+    import torch
+    from skimage.metrics import structural_similarity
+
+    net = lpips.LPIPS(net="alex", verbose=False).cuda()
+    to_t = lambda a: torch.as_tensor(a, dtype=torch.float32).permute(2, 0, 1)[None].cuda() * 2 - 1
+    out = {"psnr": [], "ssim": [], "lpips": []}
+    for gt, T in zip(images, poses):
+        pred = render(model, T, K, gt.shape[1], gt.shape[0])
+        out["psnr"].append(psnr(pred, gt))
+        out["ssim"].append(float(structural_similarity(pred, gt, channel_axis=2, data_range=1.0)))
+        with torch.no_grad():
+            out["lpips"].append(float(net(to_t(pred), to_t(gt))))
+    out.update({f"{k}_mean": float(np.mean(v)) for k, v in list(out.items())})
+    return out
+
+
+def subset(model: SplatModel, keep: np.ndarray) -> SplatModel:
+    """The Gaussians selected by boolean mask `keep` (fit stats carried over)."""
+    return replace(model, means=model.means[keep], scales=model.scales[keep],
+                   rotations=model.rotations[keep], opacities=model.opacities[keep],
+                   sh_coeffs=model.sh_coeffs[keep])
 
 
 def extract_surface(model: SplatModel, method: str = "opacity_threshold", **kwargs):
@@ -160,8 +310,46 @@ def extract_surface(model: SplatModel, method: str = "opacity_threshold", **kwar
     stretched along a viewing ray, and distinguishing them is the whole problem.
     Whatever rule you adopt, state it as a predicate on the scales and show what
     it removes.
+
+    Returns a POINT SET, (points (M, 3), info). A point set is what C3's metric
+    and Part E consume, and it avoids a meshing step whose own parameters would
+    confound the comparison. Procedure (each stage's count is in `info`):
+      1. floaters: the provided ``filter_floaters`` (opacity > opacity_threshold,
+         max scale < max_scale_m, not isolated from its k nearest neighbours);
+      2. anisotropy: with sorted scales s1 >= s2 >= s3, drop NEEDLES, i.e.
+         s1 / s2 > needle_ratio. A flat disc (s1 ~ s2 >> s3) is a surface element
+         and is kept; only one long axis marks a Gaussian stretched along a ray;
+      3. points: each kept Gaussian contributes its centre plus
+         `samples_per_gaussian` points drawn on its disc (its two largest axes,
+         within one standard deviation), so large flat splats cover their area.
+    kwargs: opacity_threshold (0.1), max_scale_m (0.5), needle_ratio (4.0),
+    samples_per_gaussian (4), seed (0).
     """
-    raise NotImplementedError("Lab 1 C2: extract a surface from the splat model")
+    if method != "opacity_threshold":
+        raise ValueError(f"unknown method {method!r}")
+    ratio, k = kwargs.get("needle_ratio", 4.0), kwargs.get("samples_per_gaussian", 4)
+    keep_float = filter_floaters(model, opacity_threshold=kwargs.get("opacity_threshold", 0.1),
+                                 max_scale_m=kwargs.get("max_scale_m", 0.5))
+    s = np.sort(model.scales, axis=1)[:, ::-1]
+    needle = s[:, 0] / s[:, 1] > ratio
+    keep = keep_float & ~needle
+    info = {"n_gaussians": model.n_gaussians, "removed_floaters": int((~keep_float).sum()),
+            "removed_needles": int((keep_float & needle).sum()), "kept": int(keep.sum()),
+            "keep_mask": keep, "needle_ratio": ratio}
+
+    m = subset(model, keep)
+    pts = [m.means]
+    if k and len(m.means):
+        x, y, z, w = m.rotations.T                                        # rotation matrices
+        R = np.stack([np.stack([1 - 2 * (y*y + z*z), 2 * (x*y - z*w), 2 * (x*z + y*w)], -1),
+                      np.stack([2 * (x*y + z*w), 1 - 2 * (x*x + z*z), 2 * (y*z - x*w)], -1),
+                      np.stack([2 * (x*z - y*w), 2 * (y*z + x*w), 1 - 2 * (x*x + y*y)], -1)], 1)
+        order = np.argsort(-m.scales, axis=1)[:, :2]                      # two largest axes
+        axes = np.take_along_axis(R, order[:, None, :], 2)                # (M, 3, 2)
+        sig = np.take_along_axis(m.scales, order, 1)                      # (M, 2)
+        uv = np.random.default_rng(kwargs.get("seed", 0)).uniform(-1, 1, (len(m.means), k, 2))
+        pts.append((m.means[:, None] + np.einsum("mij,mkj->mki", axes, uv * sig[:, None])).reshape(-1, 3))
+    return np.concatenate(pts), info
 
 
 def evaluate_geometry(surface_points: np.ndarray, gt_mesh_points: np.ndarray,
@@ -179,4 +367,6 @@ def evaluate_geometry(surface_points: np.ndarray, gt_mesh_points: np.ndarray,
     rewarded for reproducing appearance from the training viewpoints and is
     indifferent to where the geometry actually sits along the ray.
     """
-    raise NotImplementedError("Lab 1 C3: evaluate the extracted geometry")
+    from rob498.metrics import accuracy_completeness
+
+    return accuracy_completeness(surface_points, gt_mesh_points, threshold)

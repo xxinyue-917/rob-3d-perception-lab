@@ -1,0 +1,28 @@
+#!/bin/bash
+# Lab 1 Part C (3DGS) on a Great Lakes GPU node.  Submit from the repo root:
+#   mkdir -p logs && sbatch scripts/gl_part_c.sbat
+# Needs $DATA/eval_scene/ (cameras.json, images/, depth/, mesh.ply) first.
+# Once, on a login node, fetch the LPIPS weights (compute nodes may be offline):
+#   python -c "import lpips; lpips.LPIPS(net='alex')"
+#SBATCH --job-name=lab1-partc
+#SBATCH --account=rob498_rob598s002f26_class
+#SBATCH --partition=spgpu
+#SBATCH --gpus=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=04:00:00
+#SBATCH --output=logs/%x-%j.log
+
+set -euo pipefail
+eval "$(conda shell.bash hook)"
+conda activate rob498
+# gsplat JIT-compiles its CUDA kernels on first use and needs nvcc 12.x for it;
+# the build is cached in ~/.cache/torch_extensions afterwards.
+module load "$(module -t avail cuda 2>&1 | grep -m1 '^cuda/12')"
+
+DATA=${DATA:-/scratch/rob498_rob598s002f26_class_root/rob498_rob598s002f26_class/$USER/lab1_data}
+EVAL_SCENE=25aa952aa3
+OUT=${OUT:-results_part_c}     # own dir: each run_lab1 call rewrites its manifest and tables
+nvidia-smi --query-gpu=name,memory.total --format=csv
+nvcc --version | tail -1
+python -u lab1/run_lab1.py --data "$DATA" --out "$OUT" --part c --eval-scene-id "$EVAL_SCENE"

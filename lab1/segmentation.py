@@ -171,13 +171,16 @@ def build_model(architecture: str = "minkowski", num_classes: int = 20, **kwargs
 FEATURE_DIM = 3  # voxel centre xyz: xy centred, z above the floor (no colour)
 
 
-def load_class_subset(data_root, num_classes=100):
-    """(names, lut): segmentation/top100.txt if present, else the most frequent
-    training classes. lut maps raw label -> [0, num_classes), -1 = ignore."""
+def load_class_subset(data_root, num_classes=100, classes_file=None):
+    """(names, lut): `classes_file` (e.g. ScanNet++'s official
+    metadata/semantic_benchmark/top100.txt), else segmentation/top100.txt if
+    present, else the most frequent training classes.
+    lut maps raw label -> [0, num_classes), -1 = ignore."""
     seg_dir = Path(data_root) / "segmentation"
     raw = load_class_names(data_root)
-    if (seg_dir / "top100.txt").exists():
-        names = [n.strip() for n in (seg_dir / "top100.txt").read_text().splitlines() if n.strip()]
+    listed = Path(classes_file) if classes_file else seg_dir / "top100.txt"
+    if listed.exists():
+        names = [n.strip() for n in listed.read_text().splitlines() if n.strip()]
     else:
         counts = np.zeros(len(raw), np.int64)
         for f in sorted((seg_dir / "train").glob("*.npz")):
@@ -192,9 +195,11 @@ def load_class_subset(data_root, num_classes=100):
     return names, lut
 
 
-class VoxelMappingError(ValueError):
+class SceneMappingError(ValueError):
+    description = "Invalid scene label lookup"
+
     def __init__(self, stage, detail, **arrays):
-        super().__init__(f"Invalid point-to-voxel mapping ({stage}): {detail}")
+        super().__init__(f"{self.description} ({stage}): {detail}")
         self.stage = stage
         self.arrays = arrays
 
@@ -207,6 +212,34 @@ class VoxelMappingError(ValueError):
                      augmentation_seed=seed if seed is not None else -1,
                      voxel_size=voxel_size, numpy_version=np.__version__, **self.arrays)
             return stream.name
+
+
+class VoxelMappingError(SceneMappingError):
+    description = "Invalid point-to-voxel mapping"
+
+
+def _map_scene_labels(raw, lut, *, operands=None):
+    """Map raw labels and optionally expose the operands used by this invocation."""
+    if operands is None:
+        operands = {}
+    operands.update(loaded_labels=raw, lookup_table=lut, lut_size=len(lut))
+    decoded = operands.get("decoded_labels")
+    if decoded is not None and decoded.dtype.kind in "iu" and not np.array_equal(decoded, raw):
+        raise SceneMappingError("label_conversion", "decoded and converted labels differ", **operands)
+    raw_max = int(raw.max(initial=-1))
+    operands["observed_max_before_clip"] = raw_max
+    if raw_max >= len(lut):
+        raise SceneMappingError("loaded_label_range", f"maximum {raw_max}, table size {len(lut)}",
+                                observed_max=raw_max, **operands)
+    indices = raw.clip(0)
+    operands["lookup_indices"] = indices
+    if indices.min(initial=0) < 0 or indices.max(initial=-1) >= len(lut):
+        raise SceneMappingError("clipped_index_range", f"table size {len(lut)}", **operands)
+    try:
+        mapped = lut[indices]
+    except IndexError as error:
+        raise SceneMappingError("label_indexing", str(error), **operands) from error
+    return np.where(raw >= 0, mapped, -1)
 
 
 def _voxelize_fast(points, voxel_size):
@@ -284,8 +317,9 @@ class SceneDataset(torch.utils.data.Dataset):
     """One split; preprocessing runs in DataLoader workers. train/evaluate set voxel_size."""
 
     def __init__(self, data_root, split, lut, train=False, max_scenes=None, trace_scenes=False,
-                 failure_dir=None):
-        self.files = sorted((Path(data_root) / "segmentation" / split).glob("*.npz"))[:max_scenes]
+                 failure_dir=None, exclude=()):
+        files = sorted((Path(data_root) / "segmentation" / split).glob("*.npz"))
+        self.files = [f for f in files if f.stem not in set(exclude)][:max_scenes]  # held-out eval scene
         self.lut, self.train, self.voxel_size = lut, train, 0.05
         self.trace_scenes = trace_scenes
         self.failure_dir = failure_dir
@@ -301,14 +335,14 @@ class SceneDataset(torch.utils.data.Dataset):
             print(context, file=sys.stderr, flush=True)
         try:
             scene = load_seg_scene(path)
-            labels = np.where(scene.segment >= 0, self.lut[scene.segment.clip(0)], -1)
+            labels = _map_scene_labels(scene.segment, self.lut)
             rng = np.random.default_rng(seed) if self.train else None
             coords, feats, vlab, inverse = prepare_scene(
                 scene.coord, labels, self.voxel_size, self.lut.max() + 1, rng,
                 max_voxels=400_000 if self.train else None)
         except Exception as error:
             capture = ""
-            if isinstance(error, VoxelMappingError) and self.failure_dir is not None:
+            if isinstance(error, SceneMappingError) and self.failure_dir is not None:
                 try:
                     capture = f"; capture={error.save(self.failure_dir, path, seed, self.voxel_size)}"
                 except OSError as save_error:
@@ -370,9 +404,9 @@ def collate(samples, *, num_classes=None, failure_dir=None):
 
 
 def make_loader(data_root, split, lut, train=False, max_scenes=None, num_workers=16, trace_scenes=False,
-                failure_dir=None):
+                failure_dir=None, exclude=()):
     return torch.utils.data.DataLoader(
-        SceneDataset(data_root, split, lut, train, max_scenes, trace_scenes, failure_dir),
+        SceneDataset(data_root, split, lut, train, max_scenes, trace_scenes, failure_dir, exclude),
         batch_size=2 if train else 1, shuffle=train, num_workers=num_workers,
         collate_fn=partial(collate, num_classes=int(lut.max()) + 1, failure_dir=failure_dir),
         multiprocessing_context="spawn" if num_workers else None)

@@ -28,6 +28,7 @@ from rob498.config import RunManifest              # noqa: E402
 PARTS = ["b", "c", "d", "e"]
 B_EPOCHS = 50
 B_VOXEL_SIZES = (0.02, 0.05, 0.10)
+C_ITERATIONS = 30_000
 
 
 def main() -> int:
@@ -41,6 +42,11 @@ def main() -> int:
                     help="Part B preprocessing workers (default: %(default)s).")
     ap.add_argument("--trace-scenes", action="store_true",
                     help="Part B: print the scene and augmentation seed before preprocessing.")
+    ap.add_argument("--b-classes-file", type=Path, default=None,
+                    help="Part B class list, one name per line (e.g. ScanNet++ "
+                         "metadata/semantic_benchmark/top100.txt).")
+    ap.add_argument("--eval-scene-id", default=None,
+                    help="Scene used for Parts C-E; held out of Part B training.")
     ap.add_argument("--recon-threshold", type=float, default=0.05,
                     help="One threshold for C3 and D3, so the splat and "
                          "feed-forward numbers are comparable.")
@@ -97,10 +103,8 @@ def _run_part(part, args, manifest, table) -> None:
         _run_part_b(args, manifest, table)
         return
     if part == "c":
-        import splatting  # noqa: F401
-        raise NotImplementedError(
-            "Part C: fit_splats on held-out views, extract_surface, "
-            "evaluate_geometry at --recon-threshold.")
+        _run_part_c(args, manifest, table)
+        return
     if part == "d":
         import feedforward  # noqa: F401
         raise NotImplementedError(
@@ -116,6 +120,79 @@ def _run_part(part, args, manifest, table) -> None:
             "find_ranking_flip and explain the mechanism.")
 
 
+def _run_part_c(args, manifest, table) -> None:
+    import csv
+
+    import gsplat
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    import splatting as sp
+    from dataset import load_eval_scene
+
+    out = args.out / "part_c"
+    out.mkdir(parents=True, exist_ok=True)
+    scene = load_eval_scene(args.data)
+    manifest.add_param("c_eval_scene", args.eval_scene_id or scene.root.name)
+    manifest.add_param("c_views", f"{len(scene.train)} train / {len(scene.test)} held-out")
+    manifest.add_param("c_rasterizer", f"gsplat {gsplat.__version__}")
+    manifest.add_param("c_iterations", C_ITERATIONS)
+
+    # C1: fit on the training views only, score on the held-out ones.
+    pts, cols = scene.fused_points(scene.train)
+    model = sp.fit_splats(scene.images(scene.train), scene.poses(scene.train), scene.K,
+                          C_ITERATIONS, init_points=pts, init_colors=cols, seed=args.seed)
+    np.savez(out / "splats.npz", means=model.means, scales=model.scales,
+             rotations=model.rotations, opacities=model.opacities, sh_coeffs=model.sh_coeffs)
+    test_imgs, test_poses = scene.images(scene.test), scene.poses(scene.test)
+    c1 = sp.evaluate_views(model, test_imgs, test_poses, scene.K)
+    with open(out / "c1_views.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["view", "psnr", "ssim", "lpips"])
+        w.writerows(zip(scene.test, c1["psnr"], c1["ssim"], c1["lpips"]))
+    summary = {**model.summary(), **{k: c1[f"{k}_mean"] for k in ("psnr", "ssim", "lpips")}}
+    for k, v in summary.items():
+        manifest.add_result(f"c1_{k}", v)
+    print("  C1: " + ", ".join(f"{k} {v:.4g}" for k, v in summary.items()))
+
+    # C2/C3: same fit, three extraction rules -- PSNR barely moves, geometry does.
+    gt = scene.gt_points()
+    rows, variants = [], {"all gaussians": dict(opacity_threshold=0.0, max_scale_m=np.inf,
+                                                needle_ratio=np.inf),
+                          "floaters removed": dict(needle_ratio=np.inf),
+                          "floaters + needles removed": {}}
+    for name, kw in variants.items():
+        surf, info = sp.extract_surface(model, **kw)
+        r = sp.evaluate_geometry(surf, gt, args.recon_threshold)
+        p = sp.evaluate_views(sp.subset(model, info["keep_mask"]), test_imgs, test_poses,
+                              scene.K)["psnr_mean"]
+        rows.append({"variant": name, "kept": info["kept"], "removed_floaters":
+                     info["removed_floaters"], "removed_needles": info["removed_needles"],
+                     "psnr": p, **r.summary()})
+        print(f"  C3 {name}: PSNR {p:.2f}, acc {r.accuracy_mean:.3f} m, "
+              f"comp {r.completeness_mean:.3f} m, F {r.f_score:.3f}")
+    with open(out / "c3_variants.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+    # C2 figure: top-down view of the extracted surface over the GT, coloured by error.
+    sub = np.random.default_rng(0).permutation(len(surf))[:100_000]
+    fig, ax = plt.subplots(figsize=(7, 7))
+    ax.scatter(gt[:, 0], gt[:, 1], s=0.2, c="lightgray", label="GT mesh samples")
+    sc = ax.scatter(surf[sub, 0], surf[sub, 1], s=0.2, c=r.dist_pred_to_gt[sub], cmap="viridis",
+                    vmax=2 * args.recon_threshold)
+    fig.colorbar(sc, label="distance to GT (m)")
+    ax.set(aspect="equal", xlabel="x (m)", ylabel="y (m)", title="3DGS surface vs GT (top-down)")
+    fig.savefig(out / "surface_vs_gt.png", dpi=150)
+    plt.close(fig)
+
+    table.rows[1][1:4] = [round(summary["psnr"], 2), round(model.memory_mb(), 1),
+                          round(model.fit_time_s, 1)]  # fidelity = held-out PSNR (dB)
+
+
 def _run_part_b(args, manifest, table) -> None:
     import json
 
@@ -129,19 +206,24 @@ def _run_part_b(args, manifest, table) -> None:
 
     out = args.out / "part_b"
     out.mkdir(parents=True, exist_ok=True)
-    names, lut = seg.load_class_subset(args.data)
-    (out / "classes_used.txt").write_text("\n".join(names))
+    names, lut = seg.load_class_subset(args.data, classes_file=args.b_classes_file)
+    used = out / "classes_used.txt"
+    if used.exists() and used.read_text().split("\n") != names:  # stale checkpoints would be reused
+        raise RuntimeError(f"{out} holds a run with a different class list; use a fresh --out")
+    used.write_text("\n".join(names))
     for key, v in [("b_epochs", B_EPOCHS), ("b_voxel_sizes_m", B_VOXEL_SIZES),
                    ("b_features", "xyz only"), ("b_from_pretrained", False),
                    ("b_fidelity", "val mIoU, point-level"), ("b_num_classes", len(names)),
-                   ("b_classes", "official top100.txt" if (args.data / "segmentation" /
-                    "top100.txt").exists() else "100 most frequent in train"),
+                   ("b_classes", str(args.b_classes_file) if args.b_classes_file
+                    else "100 most frequent in train"),
+                   ("b_excluded_scenes", [args.eval_scene_id] if args.eval_scene_id else []),
                    ("b_optim", "AdamW lr 1e-3 wd 1e-4, OneCycle, batch 2, crop 400k voxels"),
                    ("b_aug", "z-rotation, scale 0.9-1.1, x-flip")]:
         manifest.add_param(key, v)
 
     loader_options = dict(num_workers=args.num_workers, trace_scenes=args.trace_scenes,
-                          failure_dir=out / "voxel_failures")
+                          failure_dir=out / "voxel_failures",
+                          exclude=[args.eval_scene_id] if args.eval_scene_id else [])
     manifest.add_param("b_num_workers", args.num_workers)
     val_loader = seg.make_loader(args.data, "val", lut, **loader_options)
     models = {}

@@ -18,6 +18,10 @@ eval "$(conda shell.bash hook)"
 conda activate rob498
 
 DATA=/scratch/rob498_rob598s002f26_class_root/rob498_rob598s002f26_class/shared_data
+TOP100=$DATA/scannet_plus_plus/metadata/semantic_benchmark/top100.txt  # official benchmark classes
+EVAL_SCENE=25aa952aa3          # Parts C-E scene, held out of Part B training
+OUT=${OUT:-results_top100}     # fresh dir: the old run used a different class list
 nvidia-smi --query-gpu=name,memory.total --format=csv
 # Unbuffered Python output keeps the Slurm log current.
-python -u lab1/run_lab1.py --data "$DATA" --out results/ --part b --num-workers "$SLURM_CPUS_PER_TASK"
+python -u lab1/run_lab1.py --data "$DATA" --out "$OUT" --part b --num-workers "$SLURM_CPUS_PER_TASK" \
+    --b-classes-file "$TOP100" --eval-scene-id "$EVAL_SCENE"

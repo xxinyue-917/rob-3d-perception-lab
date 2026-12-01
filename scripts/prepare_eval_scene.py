@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Build lab1's eval_scene/ from one ScanNet++ scene's iPhone capture.
+
+    python scripts/prepare_eval_scene.py <scannetpp>/data/25aa952aa3 <out>/eval_scene
+
+Per Piazza @46: the evaluation scene uses the iPhone frames with their LiDAR
+depth (the DSLR has no sensor depth) and is held out of Part B training.
+
+  images/  RGB frames decoded from iphone/rgb.mkv, downscaled by --downscale
+  depth/   uint16 mm from iphone/depth.bin (256x192 LiDAR), nearest-upsampled
+           to the RGB size so depth is pixel-aligned with RGB
+  cameras.json  poses from iphone/nerfstudio/transforms.json, OpenGL -> OpenCV
+           via dataset.cameras_from_nerfstudio; every --test-every-th frame is
+           held out (the iPhone capture has no official NVS split)
+  mesh.ply  scans/mesh_aligned_0.05.ply (laser scan, same world frame)
+
+Ends with a self-check: depth back-projected with the written poses must land
+on the GT mesh. Not graded; dataset tooling only.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import sys
+import zlib
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "lab1"), str(Path(__file__).resolve().parents[1])]
+from dataset import cameras_from_nerfstudio, load_eval_scene  # noqa: E402
+
+DEPTH_H, DEPTH_W = 192, 256  # ScanNet++ iPhone LiDAR resolution
+
+
+def read_depth(path: Path) -> np.ndarray:
+    """(N, 192, 256) float32 metres. ScanNet++ ships two encodings."""
+    raw = path.read_bytes()
+    try:  # one raw-deflate stream of float32 metres
+        d = np.frombuffer(zlib.decompress(raw, wbits=-zlib.MAX_WBITS), np.float32)
+        return d.reshape(-1, DEPTH_H, DEPTH_W)
+    except (zlib.error, ValueError):
+        pass
+    frames, pos = [], 0  # per frame: uint32 size, then a zlib (float32 m) or lz4 (uint16 mm) block
+    while pos < len(raw):
+        size = int.from_bytes(raw[pos:pos + 4], "little")
+        block, pos = raw[pos + 4:pos + 4 + size], pos + 4 + size
+        try:
+            frames.append(np.frombuffer(zlib.decompress(block, wbits=-zlib.MAX_WBITS), np.float32))
+        except zlib.error:
+            import lz4.block
+            mm = np.frombuffer(lz4.block.decompress(block, uncompressed_size=DEPTH_H * DEPTH_W * 2),
+                               np.uint16)
+            frames.append(mm.astype(np.float32) / 1000.0)
+    return np.stack(frames).reshape(-1, DEPTH_H, DEPTH_W)
+
+
+def frame_index(file_path: str) -> int:
+    digits = re.findall(r"\d+", Path(file_path).stem)
+    if not digits:
+        raise ValueError(f"cannot read a frame number from {file_path!r}")
+    return int(digits[-1])
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("scene", type=Path, help="ScanNet++ scene dir (contains iphone/ and scans/)")
+    ap.add_argument("out", type=Path, help="output eval_scene/ directory")
+    ap.add_argument("--downscale", type=int, default=2, help="RGB downscale (1920x1440 -> 960x720)")
+    ap.add_argument("--max-frames", type=int, default=400, help="uniformly subsample to at most this many")
+    ap.add_argument("--test-every", type=int, default=8, help="hold out every n-th kept frame")
+    args = ap.parse_args()
+
+    ip = args.scene / "iphone"
+    tf = json.loads((ip / "nerfstudio" / "transforms.json").read_text())
+    frames = [f for f in tf["frames"] + tf.get("test_frames", []) if not f.get("is_bad", False)]
+    frames.sort(key=lambda f: frame_index(f["file_path"]))
+    keep = np.unique(np.linspace(0, len(frames) - 1, min(args.max_frames, len(frames))).astype(int))
+    frames = [frames[i] for i in keep]
+    wanted = {frame_index(f["file_path"]): f for f in frames}
+    print(f"{len(tf['frames'])} posed frames in transforms.json; keeping {len(frames)}")
+
+    depth = read_depth(ip / "depth.bin")
+    print(f"depth.bin: {len(depth)} frames, median {np.median(depth[depth > 0]):.2f} m")
+    if max(wanted) >= len(depth):
+        raise SystemExit(f"frame {max(wanted)} has no depth ({len(depth)} depth frames)")
+
+    for sub in ("images", "depth"):
+        (args.out / sub).mkdir(parents=True, exist_ok=True)
+    W, H = tf["w"] // args.downscale, tf["h"] // args.downscale
+    cap, idx, written = cv2.VideoCapture(str(ip / "rgb.mkv")), 0, 0
+    while written < len(wanted):
+        ok, bgr = cap.read()
+        if not ok:
+            raise SystemExit(f"rgb.mkv ended at frame {idx}; wrote {written}/{len(wanted)}")
+        if idx in wanted:
+            name = f"frame_{idx:06d}"
+            cv2.imwrite(str(args.out / "images" / f"{name}.jpg"),
+                        cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA),
+                        [cv2.IMWRITE_JPEG_QUALITY, 95])
+            d = cv2.resize(depth[idx], (W, H), interpolation=cv2.INTER_NEAREST)
+            cv2.imwrite(str(args.out / "depth" / f"{name}.png"),
+                        np.clip(d * 1000.0, 0, 65535).astype(np.uint16))
+            written += 1
+        idx += 1
+
+    # Poses: rename frames to match the files, convert OpenGL -> OpenCV, rescale K.
+    for f in frames:
+        f["file_path"] = f"frame_{frame_index(f['file_path']):06d}.jpg"
+    names = [Path(f["file_path"]).stem for f in frames]
+    test = set(names[args.test_every // 2::args.test_every])
+    cams = cameras_from_nerfstudio({**tf, "frames": [f for f in frames if Path(f["file_path"]).stem not in test],
+                                    "test_frames": [f for f in frames if Path(f["file_path"]).stem in test]})
+    s = 1.0 / args.downscale
+    cams["K"] = [[tf["fl_x"] * s, 0.0, tf["cx"] * s], [0.0, tf["fl_y"] * s, tf["cy"] * s], [0.0, 0.0, 1.0]]
+    cams.update(width=W, height=H, depth_scale=1000.0, source=str(args.scene))
+    (args.out / "cameras.json").write_text(json.dumps(cams, indent=1))
+    shutil.copy(args.scene / "scans" / "mesh_aligned_0.05.ply", args.out / "mesh.ply")
+    print(f"wrote {args.out}: {len(cams['train'])} train / {len(cams['test'])} test views, {W}x{H}")
+
+    # Self-check: sensor depth placed by the written poses should sit on the GT mesh.
+    from scipy.spatial import cKDTree
+    scene = load_eval_scene(args.out.parent)
+    pts, _ = scene.fused_points(scene.train[::max(1, len(scene.train) // 15)], stride=4, voxel=0.02)
+    dist, _ = cKDTree(scene.gt_points()).query(pts)
+    med = float(np.median(dist))
+    print(f"self-check: {len(pts)} sensor points, median distance to GT mesh {med * 100:.1f} cm")
+    if med > 0.10:
+        print("WARNING: sensor geometry does not sit on the mesh -- pose convention or depth "
+              "decoding is wrong; do not use this eval_scene")
+        return 1
+    print("OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
