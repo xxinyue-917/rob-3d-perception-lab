@@ -466,7 +466,14 @@ def train(model, train_loader, val_loader, epochs: int = 50, **kwargs):
             labels = b["labels"].to(dev)
             if not (labels >= 0).any():  # all-ignore crop: loss would be NaN
                 continue
-            logits = model(b["feats"].to(dev), b["coords"].to(dev))
+            try:
+                logits = model(b["feats"].to(dev), b["coords"].to(dev))
+            except ValueError as e:  # a tiny crop leaves 1 voxel at the deepest level: BN can't train
+                if "more than 1 value per channel" not in str(e):
+                    raise
+                print(f"  skipping batch {[s.get('name') for s in b['scenes']]}: "
+                      f"{len(labels)} voxels too few for 4 downsamplings", flush=True)
+                continue
             loss = loss_fn(logits, labels)
             opt.zero_grad()
             loss.backward()
