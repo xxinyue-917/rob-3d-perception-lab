@@ -29,6 +29,8 @@ PARTS = ["b", "c", "d", "e"]
 B_EPOCHS = 50
 B_VOXEL_SIZES = (0.02, 0.05, 0.10)
 C_ITERATIONS = 30_000
+D_VIEW_COUNTS = (8, 16, 32, 64, 128, 200, 350)  # D1 sweep; 350 = every training view
+D_MAIN_VIEWS = 128                               # the run D2/D3 and Part E use
 
 
 def main() -> int:
@@ -106,10 +108,8 @@ def _run_part(part, args, manifest, table) -> None:
         _run_part_c(args, manifest, table)
         return
     if part == "d":
-        import feedforward  # noqa: F401
-        raise NotImplementedError(
-            "Part D: run_vggt with NO poses and NO intrinsics, "
-            "align_to_ground_truth, evaluate_geometry with its sim3.")
+        _run_part_d(args, manifest, table)
+        return
     if part == "e":
         import downstream  # noqa: F401
         raise NotImplementedError(
@@ -118,6 +118,106 @@ def _run_part(part, args, manifest, table) -> None:
             "label_ground_truth_occupancy on sample_task_configurations, then evaluate_representations -- "
             "which holds the query procedure fixed, as E2 requires. Finish with "
             "find_ranking_flip and explain the mechanism.")
+
+
+def _run_part_d(args, manifest, table) -> None:
+    import csv
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import torch
+
+    import feedforward as ff
+    from dataset import load_eval_scene
+
+    out = args.out / "part_d"
+    out.mkdir(parents=True, exist_ok=True)
+    scene = load_eval_scene(args.data)
+    names = scene.train                                  # same views the 3DGS fit saw
+    paths, gt = scene.image_paths(names), scene.gt_points()
+    for key, v in [("d_eval_scene", args.eval_scene_id or scene.root.name),
+                   ("d_model", "VGGT-1B (facebook/VGGT-1B), bf16, images only"),
+                   ("d_points", "depth map unprojected with predicted cameras, top 50% confidence"),
+                   ("d_view_counts", D_VIEW_COUNTS), ("d_main_views", D_MAIN_VIEWS)]:
+        manifest.add_param(key, v)
+
+    # D1 sweep: wall-clock and peak memory vs number of views (OOM is a result too);
+    # every run that fits is also aligned (D2) and scored (D3).
+    rows, main = [], None
+    for n in D_VIEW_COUNTS:
+        try:
+            r = ff.run_vggt(paths, n_views=n, view_ids=names, seed=args.seed)
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            rows.append({"n_views": n, "status": "out of memory"})
+            print(f"  D1 {n} views: out of GPU memory", flush=True)
+            continue
+        al = ff.align_to_ground_truth(r.poses, scene.poses(r.view_ids))
+        g = ff.evaluate_geometry(r, gt, args.recon_threshold, sim3=al["sim3"])
+        rows.append({"n_views": r.n_views, "status": "ok", "wall_clock_s": r.wall_clock_s,
+                     "peak_gpu_mb": r.peak_gpu_mb, "n_points": len(r.points),
+                     **{k: v for k, v in al.items() if k != "sim3"}, **g.summary()})
+        print(f"  D1 {r.n_views} views: {r.wall_clock_s:.1f} s, {r.peak_gpu_mb:.0f} MB | "
+              f"ATE {al['ate_rmse_m']:.3f} m, scale {al['scale_factor']:.3f}, "
+              f"F {g.f_score:.3f}", flush=True)
+        if n == D_MAIN_VIEWS:
+            main = (r, al, g)
+    fields = list(dict.fromkeys(k for row in rows for k in row))
+    with open(out / "d1_scaling.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+    ok = [x for x in rows if x["status"] == "ok"]
+    fig, ax = plt.subplots(1, 2, figsize=(10, 4))
+    for a, key, lab in ((ax[0], "wall_clock_s", "forward pass (s)"),
+                        (ax[1], "peak_gpu_mb", "peak GPU memory (MB)")):
+        a.plot([x["n_views"] for x in ok], [x[key] for x in ok], "o-")
+        a.set(xlabel="input views", ylabel=lab, xscale="log", yscale="log")
+    for n in [x["n_views"] for x in rows if x["status"] != "ok"]:
+        ax[1].axvline(n, ls=":", c="r", label=f"OOM at {n}")
+    ax[1].legend() if len(ok) < len(rows) else None
+    fig.tight_layout()
+    fig.savefig(out / "d1_scaling.png", dpi=150)
+    plt.close(fig)
+    if main is None:
+        raise RuntimeError(f"the {D_MAIN_VIEWS}-view run did not fit in GPU memory")
+
+    # D2 / D3 on the main run; world-frame points are what Part E queries.
+    r, al, g = main
+    world = ff.apply_sim3(al["sim3"], r.points)
+    np.savez(out / "vggt_points_world.npz", points=world, confidence=r.confidence,
+             dist_to_gt=g.dist_pred_to_gt, sim3=al["sim3"], view_ids=np.array(r.view_ids))
+    for k, v in {**{f"d2_{k}": v for k, v in al.items() if k != "sim3"},
+                 **{f"d3_{k}": v for k, v in g.summary().items()}}.items():
+        manifest.add_result(k, v)
+    worst = g.dist_pred_to_gt >= np.quantile(g.dist_pred_to_gt, 0.9)
+    sub = np.random.default_rng(0).permutation(len(world))[:200_000]
+    fig, ax = plt.subplots(1, 2, figsize=(13, 6))
+    for a, (i, j, lab) in zip(ax, ((0, 1, "top-down (x, y)"), (0, 2, "side (x, z)"))):
+        a.scatter(gt[:, i], gt[:, j], s=0.2, c="lightgray")
+        sc = a.scatter(world[sub, i], world[sub, j], s=0.2, c=g.dist_pred_to_gt[sub],
+                       cmap="magma", vmax=2 * args.recon_threshold)
+        a.set(aspect="equal", title=lab)
+    fig.colorbar(sc, ax=ax, label="distance to GT (m)")
+    fig.suptitle(f"VGGT, {r.n_views} views, Sim(3)-aligned; worst decile >= "
+                 f"{g.dist_pred_to_gt[worst].min():.3f} m")
+    fig.savefig(out / "d3_error_map.png", dpi=150)
+    plt.close(fig)
+    try:  # error-coloured cloud to inspect the worst decile in 3D (open3d viewer / MeshLab)
+        import open3d as o3d
+        pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(world[sub].astype(np.float64)))
+        e = np.clip(g.dist_pred_to_gt[sub] / (2 * args.recon_threshold), 0, 1)
+        pc.colors = o3d.utility.Vector3dVector(plt.get_cmap("magma")(e)[:, :3])
+        o3d.io.write_point_cloud(str(out / "d3_error_cloud.ply"), pc)
+    except ImportError:
+        pass
+    print(f"  D2: ATE {al['ate_rmse_m']:.3f} m, rot {al['mean_rotation_error_deg']:.2f} deg, "
+          f"scale {al['scale_factor']:.3f} | D3: acc {g.accuracy_mean:.3f} m, "
+          f"comp {g.completeness_mean:.3f} m, F {g.f_score:.3f}")
+    table.rows[2][1:4] = [round(g.f_score, 3), round(r.memory_mb(), 1),
+                          round(r.wall_clock_s, 1)]  # fidelity = F-score at --recon-threshold
 
 
 def _run_part_c(args, manifest, table) -> None:

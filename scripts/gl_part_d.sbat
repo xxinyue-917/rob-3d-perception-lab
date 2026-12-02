@@ -1,0 +1,25 @@
+#!/bin/bash
+# Lab 1 Part D (VGGT) on a Great Lakes GPU node.  Submit from the repo root:
+#   mkdir -p logs && sbatch scripts/gl_part_d.sbat
+# Needs $DATA/eval_scene/ (scripts/prepare_eval_scene.py). Once, on a login node,
+# fetch the ~5 GB weights (compute nodes may be offline):
+#   hf download facebook/VGGT-1B        # or: huggingface-cli download facebook/VGGT-1B
+#SBATCH --job-name=lab1-partd
+#SBATCH --account=rob498_rob598s002f26_class
+#SBATCH --partition=spgpu
+#SBATCH --gpus=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=03:00:00
+#SBATCH --output=logs/%x-%j.log
+
+set -euo pipefail
+eval "$(conda shell.bash hook)"
+conda activate rob498
+export HF_HUB_OFFLINE=1        # use the cached weights; fail fast instead of hanging on the network
+
+DATA=${DATA:-/scratch/rob498_rob598s002f26_class_root/rob498_rob598s002f26_class/$USER/lab1_data}
+EVAL_SCENE=25aa952aa3
+OUT=${OUT:-results_part_d}     # own dir: each run_lab1 call rewrites its manifest and tables
+nvidia-smi --query-gpu=name,memory.total --format=csv
+python -u lab1/run_lab1.py --data "$DATA" --out "$OUT" --part d --eval-scene-id "$EVAL_SCENE"

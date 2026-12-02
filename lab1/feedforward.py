@@ -6,9 +6,13 @@ its numbers incomparable to the premise of the part.
 """
 from __future__ import annotations
 
+import os
+import time
 from dataclasses import dataclass
 
 import numpy as np
+
+_VGGT = None  # loaded once per process: the D1 sweep calls run_vggt several times
 
 
 @dataclass
@@ -115,8 +119,96 @@ def run_vggt(images, n_views: int | None = None, **kwargs) -> FeedForwardResult:
     interesting quantity -- attention over views is not linear, and the point at
     which the model stops fitting in memory is a deployment fact about the
     method, not an incidental detail of your GPU.
+
+    `images`: image paths (preferred: VGGT's own loader resizes to width 518,
+    height a multiple of 14) or a (V, H, W, 3) array in [0, 1]. `n_views` picks
+    that many frames evenly spaced along the sequence.
+    kwargs: view_ids (names of `images`, default their indices); conf_percentile
+    (50 -- drop the least confident half, the VGGT demo's default);
+    points_from ("depth": depth map unprojected with the predicted cameras, which
+    the VGGT paper finds more accurate than the point head; or "point_head");
+    max_points (2_000_000, random subsample); seed (0).
+    Timing and peak memory cover the forward pass only, not loading the weights.
     """
-    raise NotImplementedError("Lab 1 D1: run the feed-forward reconstruction")
+    import torch
+    from vggt.utils.geometry import unproject_depth_map_to_point_map
+    from vggt.utils.pose_enc import pose_encoding_to_extri_intri
+
+    ids = list(kwargs.get("view_ids") or range(len(images)))
+    pick = np.arange(len(images))
+    if n_views is not None and n_views < len(images):
+        pick = np.unique(np.linspace(0, len(images) - 1, n_views).round().astype(int))
+    imgs, ids = [images[i] for i in pick], [ids[i] for i in pick]
+    dev = torch.device("cuda")
+    x = _preprocess(imgs).to(dev)                                  # (V, 3, H, W) in [0, 1]
+
+    model = _load_vggt(dev)
+    dtype = torch.bfloat16 if torch.cuda.get_device_capability(dev)[0] >= 8 else torch.float16
+    torch.cuda.reset_peak_memory_stats(dev)
+    torch.cuda.synchronize(dev)
+    t0 = time.perf_counter()
+    with torch.no_grad(), torch.autocast("cuda", dtype=dtype):
+        pred = model(x)
+    torch.cuda.synchronize(dev)
+    wall, peak = time.perf_counter() - t0, torch.cuda.max_memory_allocated(dev) / 2**20
+
+    extr, intr = pose_encoding_to_extri_intri(pred["pose_enc"], x.shape[-2:])
+    extr, intr = extr[0].float().cpu().numpy(), intr[0].float().cpu().numpy()   # (V,3,4) world->cam
+    if kwargs.get("points_from", "depth") == "depth":
+        pts = unproject_depth_map_to_point_map(pred["depth"][0].float().cpu().numpy(), extr, intr)
+        conf = pred["depth_conf"][0].float().cpu().numpy()
+    else:
+        pts = pred["world_points"][0].float().cpu().numpy()
+        conf = pred["world_points_conf"][0].float().cpu().numpy()
+    del pred
+    torch.cuda.empty_cache()
+    pts, conf = pts.reshape(-1, 3), conf.reshape(-1)
+    ok = np.isfinite(pts).all(1) & np.isfinite(conf)
+    ok &= conf >= np.percentile(conf[ok], kwargs.get("conf_percentile", 50))
+    pts, conf = pts[ok], conf[ok]
+    m = kwargs.get("max_points", 2_000_000)
+    if len(pts) > m:
+        keep = np.random.default_rng(kwargs.get("seed", 0)).choice(len(pts), m, replace=False)
+        pts, conf = pts[keep], conf[keep]
+
+    w2c = np.tile(np.eye(4), (len(extr), 1, 1))
+    w2c[:, :3] = extr
+    return FeedForwardResult(points=pts.astype(np.float32), poses=np.linalg.inv(w2c),
+                             intrinsics=intr, n_views=len(imgs), wall_clock_s=wall,
+                             peak_gpu_mb=peak, confidence=conf.astype(np.float32), view_ids=ids)
+
+
+def _load_vggt(dev):
+    """VGGT-1B from $VGGT_WEIGHTS (a model.pt) if set, else the Hugging Face cache."""
+    global _VGGT
+    if _VGGT is None:
+        import torch
+        from vggt.models.vggt import VGGT
+
+        path = os.environ.get("VGGT_WEIGHTS")
+        if path:
+            _VGGT = VGGT()
+            _VGGT.load_state_dict(torch.load(path, map_location="cpu"))
+        else:
+            _VGGT = VGGT.from_pretrained("facebook/VGGT-1B")
+        _VGGT = _VGGT.to(dev).eval()
+    return _VGGT
+
+
+def _preprocess(images):
+    """(V, 3, H, W) float tensor: width 518, height a multiple of 14 (VGGT's crop mode)."""
+    import torch
+    import torch.nn.functional as F
+
+    if isinstance(images[0], (str, os.PathLike)):
+        from vggt.utils.load_fn import load_and_preprocess_images
+        return load_and_preprocess_images([str(p) for p in images])
+    x = torch.as_tensor(np.stack(images), dtype=torch.float32).permute(0, 3, 1, 2)
+    h = int(round(x.shape[2] * 518 / x.shape[3] / 14)) * 14
+    x = F.interpolate(x, size=(h, 518), mode="bicubic", align_corners=False).clamp(0, 1)
+    if h > 518:                                                    # centre-crop, as VGGT's loader does
+        x = x[:, :, (h - 518) // 2:(h - 518) // 2 + 518]
+    return x
 
 
 def evaluate_geometry(result: FeedForwardResult, gt_mesh_points: np.ndarray,
@@ -137,4 +229,9 @@ def evaluate_geometry(result: FeedForwardResult, gt_mesh_points: np.ndarray,
     A histogram alone does not answer this; you have to look at where the errors
     are.
     """
-    raise NotImplementedError("Lab 1 D3: evaluate the feed-forward geometry")
+    from rob498.metrics import accuracy_completeness
+
+    if sim3 is None:
+        raise ValueError("pass the sim3 from align_to_ground_truth: VGGT points are in the "
+                         "model's frame and scale, not metres")
+    return accuracy_completeness(apply_sim3(sim3, result.points), gt_mesh_points, threshold)
