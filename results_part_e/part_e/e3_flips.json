@@ -11,24 +11,20 @@
     "sensor cloud": 0.098,
     "3dgs": 0.305,
     "vggt": 0.701,
-    "tsdf": 1.193
+    "tsdf": 0.2245
   },
   "false_negative_rate": {
     "segmentation": 0.02736098852603707,
     "sensor cloud": 0.00353045013239188,
     "3dgs": 0.0,
     "vggt": 0.08031774051191527,
-    "tsdf": 0.2082965578111209
+    "tsdf": 0.03265666372462489
   },
   "flips": {
     "risk": [
       [
-        "tsdf",
-        "3dgs"
-      ],
-      [
-        "tsdf",
-        "vggt"
+        "segmentation",
+        "tsdf"
       ]
     ],
     "fnr": [
@@ -43,10 +39,6 @@
       [
         "tsdf",
         "3dgs"
-      ],
-      [
-        "tsdf",
-        "vggt"
       ]
     ]
   }
