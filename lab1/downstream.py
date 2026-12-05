@@ -293,9 +293,17 @@ class TSDFOccupancy(OccupancyQuery):
                 color, o3d.geometry.Image(np.ascontiguousarray(d, np.float32)), depth_scale=1.0,
                 depth_trunc=max_depth, convert_rgb_to_intensity=False)
             vol.integrate(rgbd, cam, np.linalg.inv(T))
+        from scipy.ndimage import distance_transform_edt
+
         g = np.asarray(vol.extract_volume_tsdf()).reshape(self.res, self.res, self.res, 2)
         # Signed distance in metres; never-observed voxels (weight 0) count as occupied.
-        self.sdf = np.where(g[..., 1] > 0, g[..., 0] * self.trunc, -self.trunc).astype(np.float32)
+        sdf = np.where(g[..., 1] > 0, g[..., 0] * self.trunc, -self.trunc)
+        # The TSDF stores PROJECTIVE distance (along the viewing ray), which overstates the
+        # clearance to surfaces seen at grazing angles (e.g. the floor). Bound it by the
+        # Euclidean distance to the nearest occupied voxel (an ESDF, as in Voxblox).
+        occ = sdf <= 0
+        esdf = distance_transform_edt(~occ, sampling=voxel_size_m) - 0.5 * voxel_size_m
+        self.sdf = np.where(occ, sdf, np.minimum(sdf, esdf)).astype(np.float32)
         self.surface_points = np.asarray(vol.extract_triangle_mesh().vertices)  # fidelity only
 
     def is_occupied(self, points: np.ndarray) -> np.ndarray:
@@ -314,7 +322,7 @@ class TSDFOccupancy(OccupancyQuery):
         return self.sdf.nbytes / 2**20
 
     def describe(self) -> str:
-        return (f"tsdf: trilinear signed distance <= r (voxel {self.voxel} m, trunc "
+        return (f"tsdf: trilinear min(projective TSDF, ESDF) <= r (voxel {self.voxel} m, trunc "
                 f"{self.trunc:.2f} m); unobserved voxels are occupied")
 
 
