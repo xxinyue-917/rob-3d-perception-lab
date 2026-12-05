@@ -1,0 +1,53 @@
+{
+  "fidelity_f_score": {
+    "segmentation": 0.9041573865535292,
+    "sensor cloud": 0.9226492269487998,
+    "3dgs": 0.8373208877792083,
+    "vggt": 0.5347555307719367,
+    "tsdf": 0.8780861394255061
+  },
+  "task_risk": {
+    "segmentation": 0.2305,
+    "sensor cloud": 0.098,
+    "3dgs": 0.305,
+    "vggt": 0.701,
+    "tsdf": 1.193
+  },
+  "false_negative_rate": {
+    "segmentation": 0.02736098852603707,
+    "sensor cloud": 0.00353045013239188,
+    "3dgs": 0.0,
+    "vggt": 0.08031774051191527,
+    "tsdf": 0.2082965578111209
+  },
+  "flips": {
+    "risk": [
+      [
+        "tsdf",
+        "3dgs"
+      ],
+      [
+        "tsdf",
+        "vggt"
+      ]
+    ],
+    "fnr": [
+      [
+        "segmentation",
+        "3dgs"
+      ],
+      [
+        "sensor cloud",
+        "3dgs"
+      ],
+      [
+        "tsdf",
+        "3dgs"
+      ],
+      [
+        "tsdf",
+        "vggt"
+      ]
+    ]
+  }
+}

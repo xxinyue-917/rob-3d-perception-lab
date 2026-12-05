@@ -20,3 +20,11 @@ __pycache__/
 .venv/
 venv/
 .DS_Store
+
+# Large run artifacts (models, splats, point clouds, archives)
+*.pt
+*.npz
+*.npy
+*.tar
+*.tar.gz
+logs/

@@ -1,0 +1,44 @@
+{
+  "run_name": "lab1",
+  "seed": 0,
+  "notes": "",
+  "params": {
+    "recon_threshold_m": 0.05,
+    "robot_radius_m": 0.15,
+    "d_eval_scene": "25aa952aa3",
+    "d_model": "VGGT-1B (facebook/VGGT-1B), bf16, images only",
+    "d_points": "depth map unprojected with predicted cameras, top 50% confidence",
+    "d_view_counts": [
+      8,
+      16,
+      32,
+      64,
+      128,
+      200,
+      350
+    ],
+    "d_main_views": 128
+  },
+  "results": {
+    "d2_ate_rmse_m": 0.07816933421019098,
+    "d2_ate_median_m": 0.041659132434773656,
+    "d2_scale_factor": 1.3537403951651539,
+    "d2_mean_rotation_error_deg": 4.911099531799268,
+    "d2_median_rotation_error_deg": 4.873515520408857,
+    "d2_n_views": 128,
+    "d3_accuracy_mean_m": 0.05294599567782027,
+    "d3_accuracy_median_m": 0.04414430469452105,
+    "d3_completeness_mean_m": 0.06022506436032741,
+    "d3_completeness_median_m": 0.04929984285902754,
+    "d3_precision": 0.5679525,
+    "d3_recall": 0.505225,
+    "d3_f_score": 0.5347555307719367,
+    "d3_threshold_m": 0.05
+  },
+  "hostname": "gl1502.arc-ts.umich.edu",
+  "python": "3.11.18",
+  "platform_": "Linux-4.18.0-553.146.1.el8_10.x86_64-x86_64-with-glibc2.28",
+  "numpy": "1.26.4",
+  "gpu": "NVIDIA A40",
+  "git_commit": "5ff93f2"
+}
