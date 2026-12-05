@@ -31,6 +31,8 @@ B_VOXEL_SIZES = (0.02, 0.05, 0.10)
 C_ITERATIONS = 30_000
 D_VIEW_COUNTS = (8, 16, 32, 64, 128, 200, 350)  # D1 sweep; 350 = every training view
 D_MAIN_VIEWS = 128                               # the run D2/D3 and Part E use
+E_N_CONFIGS = 2000
+E_TRAVERSABLE = ("floor",)  # not an obstacle for the "segmentation" row (a ground robot's view)
 
 
 def main() -> int:
@@ -55,6 +57,12 @@ def main() -> int:
     ap.add_argument("--robot-radius", type=float, default=0.15,
                     help="Part E: radius (m) of the spherical "
                          "robot, the same for every representation and the GT.")
+    for p in "bcd":
+        ap.add_argument(f"--{p}-results", type=Path, default=None,
+                        help=f"Part E: the --out of the Part {p.upper()} run (default: --out).")
+    ap.add_argument("--fn-cost", type=float, default=10.0,
+                    help="Part E: cost of a false negative (a collision) relative to a "
+                         "false positive (a detour) in the task risk.")
     args = ap.parse_args()
     if args.num_workers < 0:
         ap.error("--num-workers must be nonnegative")
@@ -111,13 +119,153 @@ def _run_part(part, args, manifest, table) -> None:
         _run_part_d(args, manifest, table)
         return
     if part == "e":
-        import downstream  # noqa: F401
-        raise NotImplementedError(
-            "Part E: implement SegmentationOccupancy, SplatOccupancy, "
-            "FeedForwardOccupancy and the TSDFOccupancy baseline, "
-            "label_ground_truth_occupancy on sample_task_configurations, then evaluate_representations -- "
-            "which holds the query procedure fixed, as E2 requires. Finish with "
-            "find_ranking_flip and explain the mechanism.")
+        _run_part_e(args, manifest, table)
+
+
+def _run_part_e(args, manifest, table) -> None:
+    import csv
+    import json
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import torch
+
+    import downstream as ds
+    import feedforward as ff
+    import segmentation as seg
+    import splatting as sp
+    from dataset import load_eval_scene
+    from rob498.metrics import accuracy_completeness
+
+    out = args.out / "part_e"
+    out.mkdir(parents=True, exist_ok=True)
+    r, scene = args.robot_radius, load_eval_scene(args.data)
+    b_dir, c_dir, d_dir = [p or args.out for p in (args.b_results, args.c_results, args.d_results)]
+    v, f = scene.gt_mesh()
+    gt_surf = scene.gt_points()
+    fidelity = lambda pts: accuracy_completeness(pts, gt_surf, args.recon_threshold).f_score
+
+    # E1: configurations in space the training cameras observed, labelled by the GT mesh.
+    pts = ds.sample_task_configurations(scene, n=E_N_CONFIGS, seed=args.seed, robot_radius_m=r,
+                                        cameras=scene.train)
+    gt = ds.label_ground_truth_occupancy(pts, v, f, r)
+    np.savez(out / "e1_configurations.npz", points=pts, gt_occupied=gt)
+    print(f"  E1: {len(pts)} configurations (seed {args.seed}, r = {r} m), "
+          f"{gt.mean():.1%} in collision", flush=True)
+    for key, val in [("e_n_configs", E_N_CONFIGS), ("e_cameras", "training views"),
+                     ("e_gt", "unsigned distance to GT mesh <= r"), ("e_fn_cost", args.fn_cost),
+                     ("e_traversable", E_TRAVERSABLE), ("e_timing", "best of 3, CPU")]:
+        manifest.add_param(key, val)
+
+    def timed(fn):
+        t0 = time.perf_counter()
+        return fn(), time.perf_counter() - t0
+
+    queries, build, fid = [], {}, {}
+    # B: sensor cloud of the training views, labelled by the 5 cm Part B model.
+    ck = torch.load(b_dir / "part_b" / "model_5cm.pt", map_location="cuda")
+    names = list(ck["classes"])
+    net = seg.build_model(num_classes=len(names), in_channels=seg.FEATURE_DIM).cuda()
+    net.load_state_dict(ck["state_dict"])
+    cloud, _ = scene.fused_points(scene.train)
+    with torch.no_grad():
+        labels, t_seg = timed(lambda: seg.predict(net, cloud, ck["voxel_size"]))
+    del net
+    torch.cuda.empty_cache()
+    walk = [i for i, n in enumerate(names) if n in E_TRAVERSABLE]
+    for name, obst in (("segmentation", [i for i in range(len(names)) if i not in walk]),
+                       ("sensor cloud", range(len(names)))):   # all classes: labels unused
+        q, t = timed(lambda: ds.SegmentationOccupancy(cloud, labels, obst, r))
+        q.name = name
+        queries.append(q)
+        build[name] = t_seg + t
+        fid[name] = fidelity(cloud[np.isin(labels, list(obst))])
+
+    # C: the fitted splats.
+    model = sp.SplatModel(**{k: v for k, v in np.load(c_dir / "part_c" / "splats.npz").items()})
+    q, t = timed(lambda: ds.SplatOccupancy(model, r))
+    queries.append(q)
+    c_res = json.loads((c_dir / "manifest.json").read_text()).get("results", {})
+    build["3dgs"] = c_res.get("c1_fit_time_s", float("nan")) + t
+    fid["3dgs"] = fidelity(sp.extract_surface(model, opacity_threshold=0.0, max_scale_m=np.inf,
+                                              needle_ratio=np.inf)[0])
+    del model
+
+    # D: the 128-view VGGT points, back to model units, then the D2 Sim(3).
+    d = np.load(d_dir / "part_d" / "vggt_points_world.npz")
+    S = d["sim3"]
+    res = ff.FeedForwardResult(points=ff.apply_sim3(np.linalg.inv(S), d["points"]),
+                               poses=np.tile(np.eye(4), (3, 1, 1)), intrinsics=None,
+                               n_views=len(d["view_ids"]), wall_clock_s=0.0, peak_gpu_mb=0.0)
+    q, t = timed(lambda: ds.FeedForwardOccupancy(res, S, r))
+    queries.append(q)
+    with open(d_dir / "part_d" / "d1_scaling.csv") as fh:
+        fwd = {int(x["n_views"]): x.get("wall_clock_s") for x in csv.DictReader(fh)}
+    build["vggt"] = float(fwd.get(D_MAIN_VIEWS) or "nan") + t
+    fid["vggt"] = fidelity(d["points"])
+
+    # TSDF baseline from the same training-view depth.
+    depths = np.stack([scene.depth(n) for n in scene.train])
+    q, t = timed(lambda: ds.TSDFOccupancy(depths, scene.poses(scene.train), scene.K, 0.04, r))
+    del depths
+    queries.append(q)
+    build["tsdf"], fid["tsdf"] = t, fidelity(q.surface_points)
+
+    # E2: the fixed evaluation; E3: rankings by geometric F-score vs by task risk.
+    res = ds.evaluate_representations(queries, pts, gt)
+    rows = []
+    for q in queries:
+        m = res[q.name]
+        risk = (args.fn_cost * m["fn"] + m["fp"]) / len(pts)
+        rows.append({"representation": q.name, "fidelity_f": fid[q.name], "build_s": build[q.name],
+                     **{k: m[k] for k in m if k != "description"}, "task_risk": risk,
+                     "description": m["description"]})
+        print(f"  E2 {q.name}: FNR {m['false_negative_rate']:.3f}, FPR "
+              f"{m['false_positive_rate']:.3f}, risk {risk:.3f}, F {fid[q.name]:.3f}, "
+              f"{m['query_latency_ms']:.4f} ms/query, {m['memory_mb']:.1f} MB", flush=True)
+        for k in ("false_negative_rate", "false_positive_rate", "query_latency_ms", "memory_mb"):
+            manifest.add_result(f"e2_{q.name.replace(' ', '_')}_{k}", m[k])
+    with open(out / "e2_results.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    risk = {x["representation"]: x["task_risk"] for x in rows}
+    fnr = {x["representation"]: x["false_negative_rate"] for x in rows}
+    flips = {"risk": ds.find_ranking_flip(fid, risk, higher_is_better_task=False),
+             "fnr": ds.find_ranking_flip(fid, fnr, higher_is_better_task=False)}
+    (out / "e3_flips.json").write_text(json.dumps(
+        {"fidelity_f_score": fid, "task_risk": risk, "false_negative_rate": fnr, "flips": flips},
+        indent=2))
+    for k, fl in flips.items():
+        print(f"  E3 flips (F-score vs {k}): " + (", ".join(f"{a} > {b}" for a, b in fl) or "none"))
+
+    # Where each representation errs: false negatives (collisions) and false positives.
+    fig, ax = plt.subplots(1, len(queries), figsize=(5 * len(queries), 5))
+    sub = gt_surf[::20]
+    for a, q in zip(ax, queries):
+        pred = q.is_occupied(pts)
+        a.scatter(sub[:, 0], sub[:, 1], s=0.1, c="lightgray")
+        for mask, col, lab in ((pred & ~gt, "tab:blue", "FP"), (~pred & gt, "tab:red", "FN")):
+            a.scatter(pts[mask, 0], pts[mask, 1], s=6, c=col, label=f"{lab} ({mask.sum()})")
+        a.set(aspect="equal", title=q.name)
+        a.legend(loc="upper right")
+    fig.suptitle(f"Part E errors, top-down (r = {r} m, {len(pts)} configurations)")
+    fig.tight_layout()
+    fig.savefig(out / "e2_errors.png", dpi=130)
+    plt.close(fig)
+
+    row = {"segmentation": 0, "3dgs": 1, "vggt": 2, "tsdf": 3}
+    for x in rows:
+        if x["representation"] in row:
+            table.rows[row[x["representation"]]][1:] = [
+                round(x["fidelity_f"], 3), round(x["memory_mb"], 1), round(x["build_s"], 1),
+                round(x["query_latency_ms"], 4), round(x["task_risk"], 4),
+                round(x["false_negative_rate"], 3)]
+    table.notes = (f"fidelity = F-score at {args.recon_threshold} m vs GT mesh; task metric = "
+                   f"({args.fn_cost:g} FN + FP) / N over {len(pts)} configurations, r = {r} m, "
+                   f"lower is better; latency per query, CPU, best of 3.")
 
 
 def _run_part_d(args, manifest, table) -> None:
